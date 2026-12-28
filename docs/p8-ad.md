@@ -139,4 +139,10 @@ AD 下“只有某组用户能用”用 `user_filter` 加组条件即可——�
 - `{user}` 会被替换为转义后的用户名；组 DN 从 AD 取：`Get-ADGroup folio-users | Select -Expand DistinguishedName`（或 `dsquery group -name folio-users`）。
 - 组外用户：搜索无结果 → 认证失败 → **同步与 WebDAV 均 401**（两者共用同一个 `LdapAuth` 后端；会话 token 只由已认证主体签发）。
 - 登录名用 UPN 时把 `sAMAccountName={user}` 换成 `userPrincipalName={user}`。
-- **AD 同步**（`list_users()` 写 `users_cache`）目前固定搜 `(objectClass=person)`，**不受 `user_filter` 影响**——它只是 `/admin/users` 的展示列表，不参与鉴权；如需 users_cache 也只列该组，可加 `list_filter` 配置（按需补）。
+- **AD 同步 / users_cache 的语义（已与授权对齐）**：`users_cache` 表示**本系统用户 = 当前有权认证的用户集合**（供 `/admin/users`、`folio user list/quota`、`folio_users_cache_count` 使用；不参与鉴权，鉴权仍走 `user_filter`）。
+  - 列举过滤器 `list_filter` 默认**由 `user_filter` 推导**：把 `{user}` 换成 `*` 并 AND `(objectClass=person)`——所以上面按组限制时，`users_cache` 自动只包含该组成员。
+  - 每次 AD 同步是**全量对齐**：目录里已不存在（或已移出授权组）的用户会从 `users_cache` **删除**（`prune_users`，审计 detail 记 `removed=`）。
+  - 如需不同口径可显式设 `list_filter`，例如：
+    ```toml
+    list_filter = "(&(objectClass=person)(memberOf:1.2.840.113556.1.4.1941:=CN=folio-users,OU=Groups,DC=corp,DC=example,DC=com))"
+    ```

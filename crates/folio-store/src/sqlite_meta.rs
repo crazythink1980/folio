@@ -154,6 +154,30 @@ impl SqliteMetadataStore {
         Ok(())
     }
 
+    /// 清理不再出现在目录中的用户（AD 同步后调用，使 users_cache == 当前有权认证的用户集合）。
+    /// 返回删除条数。
+    pub async fn prune_users(
+        &self,
+        keep: &std::collections::HashSet<String>,
+    ) -> Result<u64, FolioError> {
+        let rows: Vec<String> = sqlx::query_scalar("SELECT username FROM users_cache")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
+        let mut removed = 0u64;
+        for u in rows {
+            if !keep.contains(&u) {
+                sqlx::query("DELETE FROM users_cache WHERE username = ?")
+                    .bind(&u)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(db_err)?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
     /// users_cache 行数（供测试/指标）。
     pub async fn count_users(&self) -> Result<i64, FolioError> {
         sqlx::query_scalar("SELECT COUNT(*) FROM users_cache")

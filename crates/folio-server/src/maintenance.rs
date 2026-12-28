@@ -172,17 +172,22 @@ pub async fn sync_directory(
     let now = unix_now();
     match backend.list_users() {
         Ok(users) => {
+            let mut keep = std::collections::HashSet::with_capacity(users.len());
             for u in &users {
                 let groups_json =
                     serde_json::to_string(&u.groups).unwrap_or_else(|_| "[]".to_string());
                 meta.upsert_user(&u.username, u.display_name.as_deref(), &groups_json, now)
                     .await?;
+                keep.insert(u.username.clone());
             }
+            // 目录里已不存在（或已不在授权组内）的用户 → 从 users_cache 移除：
+            // users_cache == “当前有权认证的本系统用户”。
+            let removed = meta.prune_users(&keep).await?;
             meta.append_audit(
                 "system",
                 "ad_sync",
                 None,
-                Some(&format!("users={}", users.len())),
+                Some(&format!("users={} removed={}", users.len(), removed)),
             )
             .await?;
             metrics::gauge!("folio_users_cache_count").set(users.len() as f64);
@@ -240,6 +245,30 @@ mod tests {
         let n = sync_directory(&meta, &OkDir).await.unwrap();
         assert_eq!(n, 2);
         assert_eq!(meta.count_users().await.unwrap(), 2);
+    }
+
+    struct OnlyAliceDir;
+    impl DirectoryBackend for OnlyAliceDir {
+        fn bind(&self, _u: &str, _p: &str) -> Result<Principal, AuthError> {
+            Err(AuthError::Invalid)
+        }
+        fn list_users(&self) -> Result<Vec<DirectoryUser>, DirectoryFailure> {
+            Ok(vec![DirectoryUser {
+                username: "alice".into(),
+                display_name: Some("Alice".into()),
+                groups: vec!["dev".into()],
+            }])
+        }
+    }
+
+    #[tokio::test]
+    async fn ad_sync_prunes_users_no_longer_authorized() {
+        let meta = SqliteMetadataStore::open_in_memory().await.unwrap();
+        assert_eq!(sync_directory(&meta, &OkDir).await.unwrap(), 2);
+        assert_eq!(meta.count_users().await.unwrap(), 2);
+        // 第二次同步：bob 已不在授权组 → 从 users_cache 移除。
+        assert_eq!(sync_directory(&meta, &OnlyAliceDir).await.unwrap(), 1);
+        assert_eq!(meta.count_users().await.unwrap(), 1);
     }
 
     #[tokio::test]

@@ -54,6 +54,23 @@ pub struct LdapSettings {
     pub group_attr: String,
     /// 对 `ldap://` 使用 StartTLS（389 端口 + TLS 升级）。
     pub starttls: bool,
+    /// AD 同步列举用户用的过滤器；`None` 时由 `user_filter` 推导（`{user}`→`*`），
+    /// 使 `users_cache` 恰好等于“有权认证的本系统用户”。
+    pub list_filter: Option<String>,
+}
+
+impl LdapSettings {
+    /// 实际用于 `list_users()` 的过滤器：
+    /// 显式 `list_filter` 优先；否则 `(&(objectClass=person)<user_filter 的 {user}→*>)`。
+    pub fn effective_list_filter(&self) -> String {
+        match &self.list_filter {
+            Some(f) if !f.trim().is_empty() => f.clone(),
+            _ => format!(
+                "(&(objectClass=person){})",
+                self.user_filter.replace("{user}", "*")
+            ),
+        }
+    }
 }
 
 impl Default for LdapSettings {
@@ -66,6 +83,7 @@ impl Default for LdapSettings {
             user_filter: "(sAMAccountName={user})".to_string(),
             group_attr: "memberOf".to_string(),
             starttls: false,
+            list_filter: None,
         }
     }
 }
@@ -214,6 +232,10 @@ impl Config {
                 self.session_ttl_secs = n;
             }
         }
+        if let Ok(v) = env::var("FOLIO_LDAP_LIST_FILTER") {
+            touched = true;
+            ldap.list_filter = Some(v);
+        }
         if let Ok(v) = env::var("FOLIO_LDAP_STARTTLS") {
             touched = true;
             ldap.starttls = matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
@@ -276,5 +298,29 @@ mod tests {
         assert_eq!(AuthMode::parse("local").expect("local"), AuthMode::Local);
         assert_eq!(AuthMode::parse("Token").expect("token"), AuthMode::Token);
         assert!(AuthMode::parse("bogus").is_err());
+    }
+
+    #[test]
+    fn ldap_list_filter_default_derived_from_user_filter() {
+        let d = LdapSettings::default();
+        assert_eq!(
+            d.effective_list_filter(),
+            "(&(objectClass=person)(sAMAccountName=*))"
+        );
+        let g = LdapSettings {
+            user_filter:
+                "(&(sAMAccountName={user})(memberOf:1.2.840.113556.1.4.1941:=CN=folio-users,OU=Groups,DC=corp,DC=example,DC=com))"
+                    .to_string(),
+            ..LdapSettings::default()
+        };
+        assert_eq!(
+            g.effective_list_filter(),
+            "(&(objectClass=person)(&(sAMAccountName=*)(memberOf:1.2.840.113556.1.4.1941:=CN=folio-users,OU=Groups,DC=corp,DC=example,DC=com)))"
+        );
+        let e = LdapSettings {
+            list_filter: Some("(objectClass=user)".to_string()),
+            ..LdapSettings::default()
+        };
+        assert_eq!(e.effective_list_filter(), "(objectClass=user)");
     }
 }

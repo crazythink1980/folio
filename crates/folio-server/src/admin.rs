@@ -31,7 +31,8 @@ use tokio::net::TcpListener;
 use folio_domain::{Config, FolioError};
 
 const ADMIN_DDL: &str = "CREATE TABLE IF NOT EXISTS users_cache (\
-        username TEXT PRIMARY KEY, display_name TEXT, quota_bytes INTEGER, synced_at INTEGER NOT NULL);\
+        username TEXT PRIMARY KEY, display_name TEXT, quota_bytes INTEGER, synced_at INTEGER NOT NULL, \
+        groups TEXT, last_synced_at INTEGER);\
     CREATE TABLE IF NOT EXISTS audit_log (\
         id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, actor TEXT NOT NULL, \
         action TEXT NOT NULL, target TEXT, detail TEXT);\
@@ -142,18 +143,28 @@ impl AdminState {
 
     async fn list_users(&self) -> Result<Value, FolioError> {
         let rows = sqlx::query(
-            "SELECT username, display_name, quota_bytes, synced_at FROM users_cache ORDER BY username",
+            "SELECT username, display_name, quota_bytes, synced_at, groups, last_synced_at \
+             FROM users_cache ORDER BY username",
         )
         .fetch_all(&self.folio)
         .await
         .map_err(map_err)?;
         let mut users = Vec::with_capacity(rows.len());
         for row in rows {
+            let groups_raw = row
+                .try_get::<Option<String>, _>("groups")
+                .map_err(map_err)?;
+            let groups: Vec<String> = groups_raw
+                .as_deref()
+                .and_then(|g| serde_json::from_str::<Vec<String>>(g).ok())
+                .unwrap_or_default();
             users.push(json!({
                 "username": row.try_get::<String, _>("username").map_err(map_err)?,
                 "display_name": row.try_get::<Option<String>, _>("display_name").map_err(map_err)?,
                 "quota_bytes": row.try_get::<Option<i64>, _>("quota_bytes").map_err(map_err)?,
                 "synced_at": row.try_get::<i64, _>("synced_at").map_err(map_err)?,
+                "groups": groups,
+                "last_synced_at": row.try_get::<Option<i64>, _>("last_synced_at").map_err(map_err)?,
             }));
         }
         Ok(json!({ "users": users }))

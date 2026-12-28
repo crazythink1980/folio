@@ -27,6 +27,7 @@ pub struct Ldap3Backend {
     user_filter: String,
     group_attr: String,
     starttls: bool,
+    list_filter: String,
 }
 
 /// RFC4515 过滤值转义。
@@ -57,6 +58,7 @@ impl Ldap3Backend {
             user_filter: s.user_filter.clone(),
             group_attr: s.group_attr.clone(),
             starttls: s.starttls,
+            list_filter: s.effective_list_filter(),
         })
     }
 
@@ -128,12 +130,7 @@ impl DirectoryBackend for Ldap3Backend {
         let group_attr = self.group_attr.as_str();
         let attr_refs = ["sAMAccountName", "displayName", "cn", group_attr];
         let (rs, _res) = c
-            .search(
-                &self.base_dn,
-                Scope::Subtree,
-                "(objectClass=person)",
-                attr_refs,
-            )
+            .search(&self.base_dn, Scope::Subtree, &self.list_filter, attr_refs)
             .map_err(|e| DirectoryFailure(e.to_string()))?
             .success()
             .map_err(|e| DirectoryFailure(e.to_string()))?;
