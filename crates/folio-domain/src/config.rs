@@ -100,6 +100,8 @@ pub struct Config {
     pub tls_key: Option<String>,
     /// AD / LDAP 设置（`auth_mode="ldap"` 时使用）。
     pub ldap: Option<LdapSettings>,
+    /// 登录会话 token 有效期（秒；ldap 模式）。默认 43200（12h）。
+    pub session_ttl_secs: u64,
 }
 
 impl Default for Config {
@@ -117,6 +119,7 @@ impl Default for Config {
             tls_cert: None,
             tls_key: None,
             ldap: None,
+            session_ttl_secs: 43_200,
         }
     }
 }
@@ -205,6 +208,11 @@ impl Config {
         if let Ok(v) = env::var("FOLIO_LDAP_BIND_PW") {
             touched = true;
             ldap.bind_pw = Some(v);
+        }
+        if let Ok(v) = env::var("FOLIO_SESSION_TTL_SECS") {
+            if let Ok(n) = v.parse::<u64>() {
+                self.session_ttl_secs = n;
+            }
         }
         if let Ok(v) = env::var("FOLIO_LDAP_STARTTLS") {
             touched = true;

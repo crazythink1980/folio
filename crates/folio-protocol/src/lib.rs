@@ -9,6 +9,7 @@ pub mod cdc;
 pub mod file;
 pub mod fs;
 pub mod lock;
+pub mod session;
 pub mod sync;
 pub mod sync_client;
 
@@ -18,6 +19,7 @@ pub use auth::{
 };
 pub use fs::FolioFs;
 pub use lock::SqliteLockSystem;
+pub use session::{SessionAuth, SessionStore};
 pub use sync::{
     ChunkRefDto, CommitRequest, ListEntry, Manifest, MissingRequest, MissingResponse, SyncError,
     SyncService,

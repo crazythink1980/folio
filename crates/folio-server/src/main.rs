@@ -19,8 +19,8 @@ use anyhow::Context;
 use dav_server::DavHandler;
 use folio_domain::{AuthMode, BlockStore, Config, FolioError, MetadataStore};
 use folio_protocol::{
-    AuthProvider, Credentials, DirectoryBackend, FolioFs, LdapAuth, SqliteLockSystem, SyncService,
-    TokenAuth,
+    AuthProvider, Credentials, DirectoryBackend, FolioFs, LdapAuth, SessionAuth, SqliteLockSystem,
+    SyncService, TokenAuth,
 };
 use folio_store::{FsBlockStore, SqliteMetadataStore};
 use hyper::server::conn::http1;
@@ -78,11 +78,16 @@ fn load_server_config(
 fn build_auth(
     config: &Config,
     meta: std::sync::Arc<folio_store::SqliteMetadataStore>,
-) -> (Auth, Auth) {
+) -> (Auth, Auth, Option<Arc<SessionAuth>>) {
     match config.auth_mode {
         AuthMode::Ldap => {
             let dir: Arc<dyn DirectoryBackend> = directory::build(config.ldap.as_ref());
             let ldap = Arc::new(LdapAuth::new(dir.clone())) as Arc<dyn AuthProvider>;
+            // 会话认证：登录（Basic→LDAP bind）换进程内 session token，之后 Bearer 直接命中会话表。
+            let ttl = Duration::from_secs(config.session_ttl_secs.max(60));
+            let sessions = Arc::new(SessionAuth::new(ldap.clone(), ttl));
+            let sync_auth = sessions.clone() as Arc<dyn AuthProvider>;
+            let webdav_auth = sessions.clone() as Arc<dyn AuthProvider>;
             // 周期 AD 同步：写 users_cache（失败写 audit + 指标，见 maintenance::sync_directory）
             let secs = env_u64("FOLIO_AD_SYNC_SECS", 3600).max(1);
             let meta2 = meta;
@@ -95,15 +100,14 @@ fn build_auth(
                     tokio::time::sleep(Duration::from_secs(secs)).await;
                 }
             });
-            let ldap2 = ldap.clone();
-            (Some(ldap), Some(ldap2))
+            (Some(sync_auth), Some(webdav_auth), Some(sessions))
         }
         _ => {
             let t = config
                 .sync_token
                 .as_ref()
                 .map(|t| Arc::new(TokenAuth::new(t.clone(), "sync")) as Arc<dyn AuthProvider>);
-            (t, None)
+            (t, None, None)
         }
     }
 }
@@ -216,7 +220,8 @@ async fn main() -> anyhow::Result<()> {
     let locks = Arc::new(SqliteLockSystem::open(&lock_db).await?);
     let blocks: Arc<dyn BlockStore> = fs_store.clone();
     let meta: Arc<dyn MetadataStore> = meta_store.clone();
-    let (sync_auth, webdav_auth): (Auth, Auth) = build_auth(&config, meta_store.clone());
+    let (sync_auth, webdav_auth, sessions): (Auth, Auth, Option<Arc<SessionAuth>>) =
+        build_auth(&config, meta_store.clone());
 
     let fs = FolioFs::new(blocks.clone(), meta.clone());
     let dav = DavHandler::builder()
@@ -271,7 +276,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let sync_listener = TcpListener::bind(sync_addr).await.context("bind sync")?;
     tokio::spawn(sync_http::serve(
-        SyncHttp::new(sync_service, sync_auth),
+        SyncHttp::new(sync_service, sync_auth, sessions),
         sync_listener,
         tls.clone(),
     ));

@@ -106,3 +106,18 @@ systemctl enable --now foliod
 - 组以 `memberOf` 的**完整 DN** 存入 users_cache；做权限判断时需映射为短组名（后续）。
 - 无 AD 环境先用 `FOLIO_FAKE_USERS="alice:pw:dev,ops"`（不设真实 LDAP 变量）+ `FOLIO_AUTH_MODE=ldap` 联调。
 - 确认连通性：`openssl s_client -connect dc01.corp.example.com:636 -showcerts`；用 `ldapsearch -H ldaps://... -D svc-folio@... -W -b "DC=corp,DC=example,DC=com" "(sAMAccountName=alice)"` 验证 bind 与 base DN。
+
+## 会话 token（登录一次，之后用 Bearer；避免每请求 LDAP bind）
+
+`auth_mode = "ldap"` 时同步服务提供登录接口，客户端启动时认证一次、换取**进程内会话 token**：
+
+- `POST /auth/login`（`Authorization: Basic user:pass`，或 JSON `{"username","password"}`）→
+  `200 {"token":"<64位hex>","expires_in_secs":N,"username":"alice"}`；凭据错误 → 401。
+- 之后所有同步请求带 `Authorization: Bearer <token>`；服务端查内存会话表（不再做 LDAP bind）。
+- `POST /auth/logout`（Bearer）→ 注销会话。
+- 会话有效期 `session_ttl_secs`（`folio.toml`，默认 43200=12h；env `FOLIO_SESSION_TTL_SECS`）；过期或**服务重启**后 token 失效。
+- 客户端 `foliosyncd`：配置 `username` + 口令（`FOLIOSYNCD_PASSWORD` 或 `.foliosyncd.secret`）时，启动即自动登录换 token；请求遇 401 自动**重新登录一次**再重试（服务重启/过期无需人工干预）。token 只在内存，进程退出即丢，重启重新登录。
+- `token` 模式不变：直接用预共享 `sync_token`（Bearer），无 `/auth/login`。
+- WebDAV 也接受该会话 Bearer token；WebDAV 客户端（资源管理器/Finder/rclone）仍走 Basic（每次请求 LDAP bind，后续可加缓存）。
+
+> 会话表在内存：多实例部署时各实例各自签发/校验（无共享），跨实例不通用；需要共享可后续把会话表落到 SQLite/Redis（当前单实例足够）。

@@ -3,7 +3,7 @@
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::net::TcpStream;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -23,11 +23,24 @@ pub enum CommitOutcome {
 }
 
 /// 同步 API 客户端。
+///
+/// 认证方式：
+/// - `token` 配置 → 直接用预共享 Bearer token；
+/// - `username`+口令 → 启动时调用 `POST /auth/login` 换取**会话 token**（`Bearer`），
+///   之后所有请求带它；遇到 401（服务重启/过期）自动重新登录一次再重试。
 pub struct SyncClient {
     host: String,
     port: u16,
-    auth: Option<String>,
+    auth: Mutex<Option<String>>,
+    creds: Option<(String, String)>,
     tls: Option<Arc<ClientConfig>>,
+}
+
+fn basic_header(user: &str, pass: &str) -> String {
+    format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"))
+    )
 }
 
 /// 传输层抽象：明文 TcpStream 或 rustls TLS 流。
@@ -70,14 +83,16 @@ impl SyncClient {
             Some((h, p)) => (h.to_string(), p.parse::<u16>().context("port")?),
             None => (hostport.to_string(), default_port),
         };
-        let auth = if let Some(t) = token {
+        let mut creds: Option<(String, String)> = None;
+        let auth: Option<String> = if let Some(t) = token {
             Some(format!("Bearer {t}"))
         } else {
             match (user, pass) {
-                (Some(u), Some(p)) => Some(format!(
-                    "Basic {}",
-                    base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}"))
-                )),
+                (Some(u), Some(p)) => {
+                    creds = Some((u.to_string(), p.to_string()));
+                    // 先以 Basic 作为回退（服务端不支持 /auth/login 时仍可用）。
+                    Some(basic_header(u, p))
+                }
                 _ => None,
             }
         };
@@ -98,12 +113,45 @@ impl SyncClient {
         } else {
             None
         };
-        Ok(Self {
+        let client = Self {
             host,
             port,
-            auth,
+            auth: Mutex::new(auth),
+            creds,
             tls,
-        })
+        };
+        // 有账号密码时，尝试登录换会话 token（失败则保留 Basic 回退）。
+        if client.creds.is_some() {
+            match client.try_login() {
+                Ok(true) => {}
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "login request failed; falling back to Basic auth");
+                }
+            }
+        }
+        Ok(client)
+    }
+
+    /// 调 `POST /auth/login`（用账号密码）换会话 token；成功则把 `auth` 设为 `Bearer <token>`。
+    /// 返回 `Ok(true)` 表示已拿到会话 token。
+    pub fn try_login(&self) -> Result<bool> {
+        let Some((u, p)) = &self.creds else {
+            return Ok(false);
+        };
+        let basic = basic_header(u, p);
+        let (st, body) = self.raw_request("POST", "/auth/login", None, None, Some(&basic))?;
+        if st != 200 {
+            return Ok(false);
+        }
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        if let Some(tok) = v.get("token").and_then(|t| t.as_str()) {
+            if let Ok(mut g) = self.auth.lock() {
+                *g = Some(format!("Bearer {tok}"));
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// 建立连接（按需 TLS）。
@@ -120,6 +168,7 @@ impl SyncClient {
         }
     }
 
+    /// 发请求；若返回 401 且配置了账号密码 → 重新登录一次并重试。
     fn request(
         &self,
         method: &str,
@@ -127,10 +176,28 @@ impl SyncClient {
         body: Option<&[u8]>,
         ctype: Option<&str>,
     ) -> Result<(u16, Vec<u8>)> {
+        let auth = self.auth.lock().ok().and_then(|g| g.clone());
+        let (st, resp) = self.raw_request(method, path, body, ctype, auth.as_deref())?;
+        if st == 401 && self.creds.is_some() {
+            // 会话失效（服务重启/过期）→ 重新登录一次再重试。
+            if let Ok(true) = self.try_login() {
+                let auth2 = self.auth.lock().ok().and_then(|g| g.clone());
+                return self.raw_request(method, path, body, ctype, auth2.as_deref());
+            }
+        }
+        Ok((st, resp))
+    }
+
+    fn raw_request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        ctype: Option<&str>,
+        auth_override: Option<&str>,
+    ) -> Result<(u16, Vec<u8>)> {
         let mut s = self.connect()?;
-        let auth = self
-            .auth
-            .as_ref()
+        let auth = auth_override
             .map(|a| format!("Authorization: {a}\r\n"))
             .unwrap_or_default();
         let ct = ctype

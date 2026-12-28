@@ -21,8 +21,8 @@ use serde_json::json;
 use tokio::net::TcpListener;
 
 use folio_protocol::{
-    AuthProvider, CommitRequest, Credentials, MissingRequest, MissingResponse, SyncError,
-    SyncService,
+    AuthProvider, CommitRequest, Credentials, MissingRequest, MissingResponse, SessionAuth,
+    SyncError, SyncService,
 };
 
 /// 同步 HTTP 服务状态。
@@ -30,12 +30,22 @@ use folio_protocol::{
 pub struct SyncHttp {
     service: SyncService,
     auth: Option<Arc<dyn AuthProvider>>,
+    /// 会话认证（ldap 模式）：提供 `/auth/login`、`/auth/logout`；token 模式为 `None`。
+    sessions: Option<Arc<SessionAuth>>,
 }
 
 impl SyncHttp {
     /// 构造（`auth=None` 表示未配置 token，所有请求 401）。
-    pub fn new(service: SyncService, auth: Option<Arc<dyn AuthProvider>>) -> Self {
-        Self { service, auth }
+    pub fn new(
+        service: SyncService,
+        auth: Option<Arc<dyn AuthProvider>>,
+        sessions: Option<Arc<SessionAuth>>,
+    ) -> Self {
+        Self {
+            service,
+            auth,
+            sessions,
+        }
     }
 }
 
@@ -91,12 +101,65 @@ async fn handle(state: &SyncHttp, req: Request<Incoming>) -> Response<Full<Bytes
     };
 
     // 认证（Bearer 或 Basic 由 Credentials 统一表达；P6 的 LdapAuth 直接消费 Basic）
-    let creds = Credentials::from_authorization(
+    let mut creds = Credentials::from_authorization(
         parts
             .headers
             .get("authorization")
             .and_then(|v| v.to_str().ok()),
     );
+    let path = parts.uri.path().to_string();
+    let query = parse_query(&parts.uri);
+
+    // POST /auth/login：用账号密码（Basic，或 JSON {username,password}）换会话 token。
+    if parts.method == Method::POST && path == "/auth/login" {
+        let Some(sessions) = &state.sessions else {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "login not enabled (token mode uses a pre-shared token)" }),
+            );
+        };
+        if matches!(creds, Credentials::Missing) {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
+                if let (Some(u), Some(p)) = (
+                    v.get("username").and_then(|x| x.as_str()),
+                    v.get("password").and_then(|x| x.as_str()),
+                ) {
+                    creds = Credentials::Basic {
+                        username: u.to_string(),
+                        password: p.to_string(),
+                    };
+                }
+            }
+        }
+        match sessions.inner().authenticate(&creds) {
+            Ok(principal) => {
+                let (token, ttl) = sessions.issue(principal.clone());
+                return json_resp(
+                    StatusCode::OK,
+                    json!({
+                        "token": token,
+                        "expires_in_secs": ttl.as_secs(),
+                        "username": principal.username,
+                    }),
+                );
+            }
+            Err(_) => {
+                return json_resp(
+                    StatusCode::UNAUTHORIZED,
+                    json!({ "error": "invalid credentials" }),
+                );
+            }
+        }
+    }
+
+    // POST /auth/logout：注销当前会话 token。
+    if parts.method == Method::POST && path == "/auth/logout" {
+        if let (Some(sessions), Credentials::Bearer(t)) = (&state.sessions, &creds) {
+            sessions.revoke(t);
+        }
+        return json_resp(StatusCode::OK, json!({ "ok": true }));
+    }
+
     let authed = match &state.auth {
         Some(a) => a.authenticate(&creds).is_ok(),
         None => false,
@@ -107,9 +170,6 @@ async fn handle(state: &SyncHttp, req: Request<Incoming>) -> Response<Full<Bytes
             json!({ "error": "unauthorized (sync token missing/invalid or not configured)" }),
         );
     }
-
-    let path = parts.uri.path().to_string();
-    let query = parse_query(&parts.uri);
 
     // GET /manifest
     if parts.method == Method::GET && path == "/manifest" {

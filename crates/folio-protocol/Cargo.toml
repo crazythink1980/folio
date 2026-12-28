@@ -20,6 +20,7 @@ blake3.workspace = true
 fastcdc.workspace = true
 http = "1"
 xmltree = "0.10"
+getrandom = "0.2"
 
 [dev-dependencies]
 folio-store.workspace = true
