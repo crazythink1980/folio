@@ -262,13 +262,24 @@ curl -sk -H "$ADM" 'https://127.0.0.1:8081/admin/audit?q=ad_sync'   # 看到 ad_
 ```
 > 已签发的会话 token 在 TTL（`session_ttl_secs`）内仍有效；要立即生效可重启 foliod（内存会话清空）或把 TTL 调小。测完记得把 alice 加回组。
 
-### 3.10 管理接口（TLS 下用 curl；`folio` CLI 目前仅支持 http）
+### 3.10 管理接口（`folio` CLI 已支持 https / --ca-cert / --insecure）
 ```bash
+# 推荐：信任 Folio 的 CA（自签场景用 /etc/folio/tls/ca.crt；企业 CA 已进系统信任时可省 --ca-cert）
+folio --url https://127.0.0.1:8081 --ca-cert /etc/folio/tls/ca.crt --token <admin_token> storage status
+folio --url https://127.0.0.1:8081 --ca-cert /etc/folio/tls/ca.crt --token <admin_token> user list
+folio --url https://127.0.0.1:8081 --ca-cert /etc/folio/tls/ca.crt --token <admin_token> lock list
+folio --url https://127.0.0.1:8081 --ca-cert /etc/folio/tls/ca.crt --token <admin_token> audit tail --limit 20
+folio --url https://127.0.0.1:8081 --ca-cert /etc/folio/tls/ca.crt --token <admin_token> lock release <opaquelocktoken:...>
+
+# 仅测试：跳过证书校验（不要在生产用）
+folio --url https://127.0.0.1:8081 --insecure --token <admin_token> storage status
+
+# 也可用环境变量：FOLIO_ADMIN_URL=https://127.0.0.1:8081 FOLIO_ADMIN_TOKEN=... FOLIO_ADMIN_CA_CERT=... folio storage status
+# （未给 --ca-cert 时默认用系统 CA 存储；若 CA 不在系统信任且未 --insecure 会报证书错误）
+
+# 等价 curl（-k 跳过校验）：
 ADM="Authorization: Bearer <admin_token>"
 curl -sk -H "$ADM" https://127.0.0.1:8081/admin/storage
-curl -sk -H "$ADM" https://127.0.0.1:8081/admin/locks
-curl -sk -H "$ADM" 'https://127.0.0.1:8081/admin/audit?limit=20'
-curl -sk -X POST -H "$ADM" https://127.0.0.1:8081/admin/locks/<token>/release
 ```
 
 ---
@@ -397,7 +408,7 @@ ss -ltnp | grep -E ':(8081|9000)'        # 仅 127.0.0.1
 | `foliosyncd` 连不上 / 401 | `server_url` 应为 **sync 端口 8082**（不是 WebDAV 4918）；https 必须配 `ca_cert`；用户名/口令错误 |
 | Windows `net use` 失败 | CA 未装到「受信任的根」；WebClient 服务未启；`BasicAuthLevel`/`FileSizeLimitInBytes` 未设；用户名用了 `CORP\alice`（应短名 `alice`） |
 | 服务重启后同步 401 | 会话表在内存，重启即失效 → foliosyncd 会自动重新登录；手工 curl 需重新 `/auth/login` |
-| `folio` CLI 报连接错误 | TLS 开启后 admin 是 https，`folio` CLI 仅支持 http → 用 `curl -sk` 访问 admin 接口（§3.10） |
+| `folio` CLI 报证书错误 | https 需信任 CA：`--ca-cert <pem>`（自签用 `/etc/folio/tls/ca.crt`）或把企业 CA 装进系统信任；仅测试可用 `--insecure`。`folio --help` 可见 `--ca-cert`/`--insecure` |
 | AD 同步没更新 | 默认 `FOLIO_AD_SYNC_SECS=3600`；测试设 60 并重启 foliod；或看 `journalctl` / `admin/audit?q=ad_sync` |
 | 用户被移出组后还能用 | 已签发会话 token 在 `session_ttl_secs` 内有效；重启 foliod 或调小 TTL |
 | 大文件/并发慢 | 数据盘用 XFS/ext4 + SSD（btrfs 并发 fsync 退化）；确认 `block_root` 在数据盘 |
