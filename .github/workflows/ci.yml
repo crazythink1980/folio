@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  quality:
+    name: fmt / clippy / test / migrations
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (stable + rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      # 缓存 ~/.cargo 与 target，命中 Cargo.lock 变化时失效。
+      - name: Cache cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
+
+      # 说明：folio-client 默认 features 含桌面 GUI（tray-icon/gtk/axum/notify-rust）；
+      # 纯 CI runner 无 GTK/appindicator 系统库，故对 folio-client 用 --no-default-features（纯 daemon）校验；
+      # 桌面版（--features desktop）请在有 GTK 的桌面/发布机构建验证。
+      - name: cargo clippy -D warnings (workspace, excl. desktop client)
+        run: cargo clippy --workspace --all-targets --exclude folio-client -- -D warnings
+
+      - name: cargo clippy -D warnings (client, headless daemon)
+        run: cargo clippy -p folio-client --no-default-features --all-targets -- -D warnings
+
+      - name: cargo build
+        run: |
+          cargo build --workspace --locked --exclude folio-client
+          cargo build -p folio-client --no-default-features --locked
+
+      - name: cargo test
+        run: |
+          cargo test --workspace --exclude folio-client
+          cargo test -p folio-client --no-default-features
+
+      # 空库迁移检查：探测数据库驱动并验证“空库可执行迁移”。
+      - name: Empty-DB migration check (auto-detect)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -Rqs 'sqlx' crates/ ; then
+            echo "::group::sqlx detected — run migrations on an empty DB via test"
+            cargo test -p folio-store migrations_run_on_empty_db -- --nocapture
+            echo "::endgroup::"
+          elif grep -Rqs 'rusqlite' crates/ ; then
+            echo "::group::rusqlite detected — run migrations on an empty DB via test"
+            cargo test -p folio-store migrations_run_on_empty_db -- --nocapture
+            echo "::endgroup::"
+          else
+            echo "No sqlx / rusqlite usage under crates/ — skipping empty-DB migration check."
+          fi

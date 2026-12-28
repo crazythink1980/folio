@@ -1,0 +1,108 @@
+# AD / LDAP 认证与 WebDAV 认证（P8）
+
+## 行为
+- `auth_mode = "ldap"` 时：
+  - **WebDAV**：启用认证中间件——从 `Authorization: Basic` 取 `username/password` → `AuthProvider(LdapAuth)` bind；无凭据/错误 → **401**（`WWW-Authenticate: Basic`）。**仅 ldap 模式启用**（其它模式不拦，避免误锁）。
+  - **同步 API**：`sync_auth = LdapAuth`，客户端用 `username` + `FOLIOSYNCD_PASSWORD`（Basic）。
+  - **AD 同步任务**：每 `FOLIO_AD_SYNC_SECS`（默认 3600）拉 `list_users()` 写 `users_cache`（失败写 `audit_log` + `folio_ad_sync_failures_total` 指标）。
+- 其它 `auth_mode`（token/local/none）：同步仍用 `sync_token`（Bearer），WebDAV 不启用认证（同现状）。
+
+## 假后端（无 AD 环境联调，已实现并验证）
+`FOLIO_FAKE_USERS="alice:pw:dev,ops;bob:pw2:dev"`（用户名:口令:组1,组2;…）。
+```bash
+FOLIO_AUTH_MODE=ldap FOLIO_FAKE_USERS="alice:pw:dev,ops;bob:pw2:dev" FOLIO_AD_SYNC_SECS=60 \
+FOLIO_LISTEN_ADDR=127.0.0.1:4918 FOLIO_SYNC_ADDR=127.0.0.1:8082 FOLIO_ADMIN_ADDR=127.0.0.1:8081 \
+FOLIO_ADMIN_TOKEN=<adm> FOLIO_DATABASE_URL=/var/lib/folio/folio.db FOLIO_BLOCK_ROOT=/var/lib/folio/blocks \
+foliod
+# WebDAV：无凭据 401 / -u alice:pw 207
+curl -s -o /dev/null -w '%{http_code}\n' -X PROPFIND -H 'Depth: 0' http://127.0.0.1:4918/
+curl -s -u alice:pw -o /dev/null -w '%{http_code}\n' -X PROPFIND -H 'Depth: 0' http://127.0.0.1:4918/
+```
+实测：WebDAV 无凭据 401、`alice:pw` 207、错误 401；同步 Basic 生效；`foliosyncd`（username+FOLIOSYNCD_PASSWORD）推送成功；`/admin/users` 出现 alice/bob。
+
+## 真实 ldap3 后端（已实现，feature = `ldap`）
+- 代码：`crates/folio-server/src/directory_ldap.rs`（`Ldap3Backend`，用 `ldap3` 的 **sync** + **tls-rustls**）。
+- 逻辑：bind 时先用服务账号搜索出用户 DN 与组（`memberOf`），再用**用户 DN + 口令**做一次 SimpleBind 验证；绝不记录口令。`list_users()` 用服务账号按 `base_dn` 搜索写 `users_cache`。
+- 依赖：`folio-server` 的 `Cargo.toml` 有 `ldap3`（optional）+ feature `ldap`，**默认不编译**。
+- 启用：
+  ```bash
+  cargo build -p folio-server --features ldap      # 或发布构建
+  export FOLIO_AUTH_MODE=ldap \
+    FOLIO_LDAP_URL="ldaps://dc.corp:636" \
+    FOLIO_LDAP_BASE_DN="DC=corp,DC=example,DC=com" \
+    FOLIO_LDAP_BIND_DN="svc-folio@corp.example.com" FOLIO_LDAP_BIND_PW="***" \
+    FOLIO_LDAP_USER_FILTER="(sAMAccountName={user})" FOLIO_LDAP_GROUP_ATTR="memberOf" \
+    FOLIO_AD_SYNC_SECS=3600
+  foliod
+  ```
+- `directory::build()` 优先真实后端（feature=ldap 且 env 齐全），否则回退到 FakeDirectory（`FOLIO_FAKE_USERS`）/ DenyDirectory。
+- **运行验证**：真实 AD 登录（WebDAV + 同步）需企业 AD 环境实测；无 AD 时用假后端验证接线（已通过）。
+- 禁止：口令不入日志/users_cache。
+
+## 389 端口 / 明文 ldap 能不能用？（安全建议）
+
+- **能**。`folio.toml [ldap] url = "ldap://dc01.corp.example.com:389"` 可以工作：`ldap3` 对 `ldap://` 走**明文 TCP**（默认不启 TLS）。我们的代码没有强制 `ldaps://`。
+- **但不建议直接 389 明文**：认证走简单 bind（口令随 bind 请求明文经过网络），域内嗅探即可拿到域账号口令。
+- **推荐**：`ldaps://…:636`；或 `ldap://…:389` + **StartTLS**（`ldap3` 需在 URL 或设置里开启 StartTLS —— 我们近期会补 `[ldap] starttls = true` 开关）。
+- **AD 内部 CA**：`ldap3` 的 rustls 后端用**系统信任库**（`rustls-native-certs`）校验证书，所以 AD 用公司内部 CA 时，必须先把该 CA 装进系统信任（`/etc/pki/ca-trust/source/anchors/` + `update-ca-trust`），否则 `ldaps`/StartTLS 会握手失败。
+- **仅内网/临时测试** 可以用 389 明文；上生产请 636 或 StartTLS。
+
+## 服务端 AD 域设置（systemd / 环境变量）
+
+`auth_mode=ldap` 时，AD 连接参数放在 **`folio.toml` 的 `[ldap]` 表**（`Config.ldap`）；环境变量 `FOLIO_LDAP_*` 可覆盖（便于用 env/secret 注入密码）。字段：
+
+```toml
+auth_mode = "ldap"
+[ldap]
+url         = "ldaps://dc01.corp.example.com:636"   # 域 corp.example.com
+base_dn     = "DC=corp,DC=example,DC=com"
+bind_dn     = "svc-folio@corp.example.com"          # 服务账号(只读)
+# bind_pw   = "***"          # 可写此处(文件 0600)；或改用 env FOLIO_LDAP_BIND_PW
+user_filter = "(sAMAccountName={user})"             # 用户用 UPN 时改 (userPrincipalName={user})
+group_attr  = "memberOf"
+starttls    = true                                   # 389 + StartTLS（需 AD 开启 LDAP over SSL/StartTLS）
+```
+
+等价的 **systemd 环境变量覆盖**写法（`/etc/folio/folio.env`，`chmod 600`；有则覆盖 `[ldap]`）：
+
+`/etc/folio/folio.env`（`chmod 600`，root:root）：
+```bash
+FOLIO_AUTH_MODE=ldap
+# ---- AD / LDAP 连接 ----
+# 域：corp.example.com → base DN：DC=corp,DC=example,DC=com
+FOLIO_LDAP_URL=ldaps://dc01.corp.example.com:636
+FOLIO_LDAP_BASE_DN=DC=corp,DC=example,DC=com
+# 服务账号（只读即可）：UPN 或完整 DN
+FOLIO_LDAP_BIND_DN=svc-folio@corp.example.com
+FOLIO_LDAP_BIND_PW=CHANGE_ME
+# 用户过滤：按“用户如何登录”选
+#  用户填纯账号 alice → (sAMAccountName={user})
+#  用户填 alice@corp.example.com（UPN）→ (userPrincipalName={user})
+FOLIO_LDAP_USER_FILTER=(sAMAccountName={user})
+# 组属性（AD 用 memberOf，返回的是组 DN）
+FOLIO_LDAP_GROUP_ATTR=memberOf
+# AD 同步周期（秒）
+FOLIO_AD_SYNC_SECS=3600
+```
+`folio.toml` 里也可设 `auth_mode = "ldap"`（等价于上面的 `FOLIO_AUTH_MODE`；两者任一即可）。
+
+构建与启动：
+```bash
+cargo build --release -p folio-server --features ldap
+# 证书/TLS 端口仍由 tls_cert/tls_key + listen/sync/admin 配置控制
+systemctl enable --now foliod
+```
+
+### AD 行为
+- **WebDAV**：启用 Basic 认证中间件——`Authorization: Basic user:pass` → LDAP bind；无/错→401。**仅 ldap 模式强制**。
+- **同步 API**：`sync_auth = LdapAuth`；`foliosyncd` 用 `username` + `FOLIOSYNCD_PASSWORD`（Basic）。
+- **AD 同步任务**：每 `FOLIO_AD_SYNC_SECS` 用服务账号 `list_users()` 写 `users_cache`（`sAMAccountName`→username、`displayName`、`memberOf`→groups）；失败写 `audit_log` + `folio_ad_sync_failures_total`。
+- **Admin API** 仍用 `admin_token`（与 AD 无关）。
+
+### 排障 / 注意（重要）
+- **必须用 LDAPS/可信证书**：`FOLIO_LDAP_URL=ldaps://...:636`。ldap3(tls-rustls) 会校验证书；**AD 用内部 CA 时，请把该 CA 装入系统信任**（`cp ca.crt /etc/pki/ca-trust/source/anchors/ && update-ca-trust`）后再启动，否则 bind 报证书错误。
+- **登录名与过滤器要匹配**：客户端若发 `DOMAIN\user`，`(sAMAccountName={user})` 不会命中；建议用户用纯账号或 UPN，并按登录形态设置 `FOLIO_LDAP_USER_FILTER`（如 `(userPrincipalName={user})`）。
+- 认证每次请求做“服务账号搜索 + 用户 bind”两次 LDAP 往返（当前未加连接池/缓存，P8 可优化）。
+- 组以 `memberOf` 的**完整 DN** 存入 users_cache；做权限判断时需映射为短组名（后续）。
+- 无 AD 环境先用 `FOLIO_FAKE_USERS="alice:pw:dev,ops"`（不设真实 LDAP 变量）+ `FOLIO_AUTH_MODE=ldap` 联调。
+- 确认连通性：`openssl s_client -connect dc01.corp.example.com:636 -showcerts`；用 `ldapsearch -H ldaps://... -D svc-folio@... -W -b "DC=corp,DC=example,DC=com" "(sAMAccountName=alice)"` 验证 bind 与 base DN。

@@ -1,0 +1,23 @@
+# 服务端配置示例；复制到 /etc/folio/folio.toml（或用作 EnvironmentFile + env）。
+listen_addr  = "0.0.0.0:4918"     # WebDAV（资源管理器/Finder/rclone）
+sync_addr    = "0.0.0.0:8082"     # 同步 API（foliosyncd）
+admin_addr   = "127.0.0.1:8081"   # 仅回环
+metrics_addr = "127.0.0.1:9000"
+database_url = "/var/lib/folio/folio.db"
+block_root   = "/var/lib/folio/blocks"
+auth_mode    = "token"            # none/local/token/ldap
+admin_token  = "REPLACE_WITH_32+_RANDOM"
+sync_token   = "REPLACE_WITH_RANDOM"
+# TLS（配置证书即三端口 https；生产替换为企业证书）
+# tls_cert = "/etc/folio/tls/cert.pem"
+# tls_key  = "/etc/folio/tls/key.pem"
+
+# ---- AD / LDAP（auth_mode="ldap" 时生效；env FOLIO_LDAP_* 可覆盖）----
+# [ldap]
+# url         = "ldaps://dc01.corp.example.com:636"
+# base_dn     = "DC=corp,DC=example,DC=com"
+# bind_dn     = "svc-folio@corp.example.com"
+# bind_pw     = "CHANGE_ME"           # 或用 env FOLIO_LDAP_BIND_PW
+# user_filter = "(sAMAccountName={user})"
+# group_attr  = "memberOf"
+# starttls    = false                # 对 ldap:// 用 StartTLS（389 → TLS）

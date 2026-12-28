@@ -1,0 +1,16 @@
+[Unit]
+Description=Folio Server (foliod)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=folio
+Group=folio
+EnvironmentFile=-/etc/folio/folio.env
+ExecStart=/usr/local/bin/foliod
+Restart=on-failure
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

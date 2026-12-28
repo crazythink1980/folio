@@ -1,0 +1,40 @@
+[package]
+name = "folio-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "foliosyncd"
+path = "src/main.rs"
+
+[features]
+# 桌面能力：配置向导(axum) + 系统通知(notify-rust) + 打开目录(open)。默认仅 daemon；
+# 发行版用 `--features desktop`。`--no-default-features` 得到纯 daemon（无 GUI 依赖）。
+default = ["desktop"]
+desktop = ["dep:axum", "dep:tokio", "dep:notify-rust", "dep:open", "tray"]
+tray = ["dep:tray-icon", "dep:gtk", "dep:muda", "dep:open"]
+
+[dependencies]
+folio-domain.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+fastcdc.workspace = true
+blake3.workspace = true
+notify = "6"
+rusqlite = { version = "0.32", features = ["bundled"] }
+base64 = "0.22"
+axum = { version = "0.8", optional = true }
+tokio = { workspace = true, optional = true }
+notify-rust = { version = "4", optional = true }
+open = { version = "5", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pemfile = "2"
+tray-icon = { version = "0.19", optional = true }
+gtk = { version = "0.18", optional = true }
+muda = { version = "0.15", optional = true }

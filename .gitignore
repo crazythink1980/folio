@@ -1,0 +1,9 @@
+# Rust 构建产物
+/target
+/probes/*/target
+
+# 本地验证用的临时 cargo 缓存 / 构建目录
+/.scratch/
+
+# 本地测试证书
+/certs/

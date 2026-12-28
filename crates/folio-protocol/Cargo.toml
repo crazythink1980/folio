@@ -1,0 +1,30 @@
+[package]
+name = "folio-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+folio-domain.workspace = true
+dav-server.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bytes = "1"
+futures-util = "0.3"
+base64 = "0.22"
+blake3.workspace = true
+fastcdc.workspace = true
+http = "1"
+xmltree = "0.10"
+
+[dev-dependencies]
+folio-store.workspace = true
+tokio.workspace = true
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+blake3.workspace = true

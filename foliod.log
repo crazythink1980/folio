@@ -1,0 +1,2 @@
+2026-11-08T08:13:02.941107Z  INFO foliod started webdav=0.0.0.0:4918 admin=127.0.0.1:8081 sync=0.0.0.0:8082
+foliod 0.1.0 — webdav http://0.0.0.0:4918/  admin http://127.0.0.1:8081/admin/*  sync http://0.0.0.0:8082/  (P5, Ctrl-C to stop)

@@ -1,0 +1,10 @@
+# 客户端配置示例；复制到 ~/.config/foliosyncd/foliosyncd.toml（chmod 600）。
+server_url         = "http://SERVER_IP:8082"   # 配 TLS 时用 https:// 并填 ca_cert
+token              = "REPLACE_WITH_SYNC_TOKEN" # ldap 模式改用 username + FOLIOSYNCD_PASSWORD
+local_dir          = "/home/USER/Folio"
+interval_secs      = 300
+exclude            = ["~$", ".tmp", ".swp"]
+upload_limit_bps   = 0
+download_limit_bps = 0
+upload_concurrency = 4
+# ca_cert = "/home/USER/.config/foliosyncd/ca.crt"

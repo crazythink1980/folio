@@ -1,0 +1,55 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/folio-domain",
+    "crates/folio-store",
+    "crates/folio-protocol",
+    "crates/folio-server",
+    "crates/folio-ctl",
+    "crates/folio-client",
+]
+# 独立验证 probe，不参与主 workspace 构建（需要额外网络依赖）。
+exclude = ["probes"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+
+# 统一依赖来源：各 crate 只写 { workspace = true }，版本在此集中管理。
+[workspace.dependencies]
+# 异步运行时
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }
+# 序列化 / 配置
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "1.2"
+clap = { version = "4", features = ["derive"] }
+# 错误处理
+thiserror = "2.0"
+anyhow = "1.0"
+# 可观测性
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt"] }
+metrics = "0.24"
+# 仅启用内置 HTTP listener（hyper server），关闭默认的 push-gateway，避免引入 rustls/aws-lc-sys 的 C 构建。
+metrics-exporter-prometheus = { version = "0.18", default-features = false, features = ["http-listener"] }
+# HTTP 服务器（Admin API / WebDAV 传输）
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+# 哈希 / 内容定义分块
+blake3 = "1.8"
+fastcdc = "5.0"
+# WebDAV（与 P0 流式验证一致，精确锁定）
+dav-server = "=0.7.0"
+# 存储后端：opendal 暂未启用（构建图不会拉取未使用的依赖）。
+opendal = "0.59"
+# 元数据层使用 sqlx 的 SQLite 后端（原生 async，bundled SQLite，无系统库依赖）。
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
+# 内部 crate
+folio-domain = { path = "crates/folio-domain" }
+folio-store = { path = "crates/folio-store" }
+folio-protocol = { path = "crates/folio-protocol" }
