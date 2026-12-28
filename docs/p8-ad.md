@@ -121,3 +121,22 @@ systemctl enable --now foliod
 - WebDAV 也接受该会话 Bearer token；WebDAV 客户端（资源管理器/Finder/rclone）仍走 Basic（每次请求 LDAP bind，后续可加缓存）。
 
 > 会话表在内存：多实例部署时各实例各自签发/校验（无共享），跨实例不通用；需要共享可后续把会话表落到 SQLite/Redis（当前单实例足够）。
+
+## 按组限制（只允许某个组的用户使用同步 / WebDAV）
+
+AD 下“只有某组用户能用”用 `user_filter` 加组条件即可——认证时先在 `base_dn` 子树按此过滤器搜用户，搜不到就 401：
+
+- **含嵌套子组**（AD 2008+ 的 `LDAP_MATCHING_RULE_IN_CHAIN`）：
+  ```toml
+  user_filter = "(&(sAMAccountName={user})(memberOf:1.2.840.113556.1.4.1941:=CN=folio-users,OU=Groups,DC=corp,DC=example,DC=com))"
+  ```
+- **仅直接成员**：
+  ```toml
+  user_filter = "(&(sAMAccountName={user})(memberOf=CN=folio-users,OU=Groups,DC=corp,DC=example,DC=com))"
+  ```
+
+要点：
+- `{user}` 会被替换为转义后的用户名；组 DN 从 AD 取：`Get-ADGroup folio-users | Select -Expand DistinguishedName`（或 `dsquery group -name folio-users`）。
+- 组外用户：搜索无结果 → 认证失败 → **同步与 WebDAV 均 401**（两者共用同一个 `LdapAuth` 后端；会话 token 只由已认证主体签发）。
+- 登录名用 UPN 时把 `sAMAccountName={user}` 换成 `userPrincipalName={user}`。
+- **AD 同步**（`list_users()` 写 `users_cache`）目前固定搜 `(objectClass=person)`，**不受 `user_filter` 影响**——它只是 `/admin/users` 的展示列表，不参与鉴权；如需 users_cache 也只列该组，可加 `list_filter` 配置（按需补）。
