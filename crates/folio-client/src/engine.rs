@@ -245,12 +245,12 @@ fn is_direct_child(root: &str, path: &str) -> bool {
 }
 
 fn deleted_backup_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    let home = crate::config::home_dir();
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let base = PathBuf::from(&home).join(".foliosyncd");
+    let base = home.join(".foliosyncd");
     let deleted = base.join("deleted");
     let dir = deleted.join(ts.to_string());
     let _ = std::fs::create_dir_all(&dir);

@@ -60,12 +60,7 @@ fn user_config_path() -> PathBuf {
     let base = std::env::var("XDG_CONFIG_HOME")
         .ok()
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".config"))
-        })
-        .unwrap_or_else(|| PathBuf::from("."));
+        .unwrap_or_else(|| folio_client::config::home_dir().join(".config"));
     base.join("foliosyncd").join("foliosyncd.toml")
 }
 

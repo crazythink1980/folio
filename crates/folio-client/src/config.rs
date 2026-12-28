@@ -95,6 +95,16 @@ impl Config {
     }
 }
 
+/// 用户主目录：`HOME`（Unix）/ `USERPROFILE`（Windows），都没有时退回 `.`。
+pub fn home_dir() -> PathBuf {
+    std::env::var("HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("USERPROFILE").ok().filter(|s| !s.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
