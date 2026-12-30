@@ -6,9 +6,9 @@
 
 use fastcdc::v2020::FastCDC;
 
-const MIN_SIZE: usize = 16 * 1024;
-const AVG_SIZE: usize = 64 * 1024;
-const MAX_SIZE: usize = 256 * 1024;
+use folio_domain::cdc::{
+    CDC_AVG_SIZE as AVG_SIZE, CDC_MAX_SIZE as MAX_SIZE, CDC_MIN_SIZE as MIN_SIZE,
+};
 
 /// 有界内存的流式 CDC。
 pub struct StreamingCdc {
@@ -20,7 +20,7 @@ pub struct StreamingCdc {
 }
 
 impl StreamingCdc {
-    /// 使用默认块大小（16K/64K/256K）构造。
+    /// 使用共享默认块大小（512K/1M/4M）构造。
     pub fn new() -> Self {
         Self {
             pending: Vec::new(),

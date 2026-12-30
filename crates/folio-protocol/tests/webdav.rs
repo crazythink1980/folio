@@ -131,8 +131,8 @@ async fn put_get_roundtrip() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn put_get_multichunk() {
     let env = setup().await;
-    // 1 MiB 伪随机数据，必然切成多个 chunk（max=256K）。
-    let data: Vec<u8> = (0..1024 * 1024).map(|i| (i * 31 % 251) as u8).collect();
+    // 6 MiB 伪随机数据，必然切成多个 chunk（P8.3 CDC: 256K/512K/2M）。
+    let data: Vec<u8> = (0..6 * 1024 * 1024).map(|i| (i * 31 % 251) as u8).collect();
     let res = put(&env.dav, "/big.bin", &data).await;
     assert!(res.status().is_success(), "PUT {}", res.status());
 

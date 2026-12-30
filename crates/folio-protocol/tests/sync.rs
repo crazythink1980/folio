@@ -95,7 +95,7 @@ async fn delta_transfer_and_resume() {
     assert_eq!(o2.status, SyncStatus::UpToDate);
     assert_eq!(o2.uploaded_bytes, 0);
 
-    // 改中间 256KB → 只上传变化块（远小于 8MB）。
+    // 改中间 256KB → 只上传变化块（含 CDC 边界漂移；P8.3 块大小 256K/512K/2M，远小于 8MB）。
     let start = 3 * 1024 * 1024;
     let new = fake_bytes(256 * 1024, 999);
     data[start..start + new.len()].copy_from_slice(&new);
@@ -105,7 +105,7 @@ async fn delta_transfer_and_resume() {
         .unwrap();
     assert_eq!(o3.status, SyncStatus::Committed);
     assert!(
-        o3.uploaded_bytes <= 1024 * 1024,
+        o3.uploaded_bytes <= 3 * 1024 * 1024,
         "只应上传变化块，实际 {}",
         o3.uploaded_bytes
     );

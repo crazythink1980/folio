@@ -7,7 +7,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 
 use crate::chunk;
 use crate::config::Config;
@@ -125,11 +125,44 @@ pub fn push_file(
     let chunks = chunk::chunk_file(local)?;
     let hashes: Vec<String> = chunks.iter().map(|c| c.hash.clone()).collect();
     let missing: HashSet<String> = client.missing(&hashes)?.into_iter().collect();
-    for c in &chunks {
-        if missing.contains(&c.hash) {
-            let bytes = chunk::read_block(local, c.offset, c.length)?;
-            client.put_block(&c.hash, &bytes)?;
-            throttle(cfg.upload_limit_bps, bytes.len());
+    let tasks: Vec<(String, u64, u32)> = chunks
+        .iter()
+        .filter(|c| missing.contains(&c.hash))
+        .map(|c| (c.hash.clone(), c.offset, c.length))
+        .collect();
+    if !tasks.is_empty() {
+        // P8.3：并发块上传（默认 4）。任一块失败即整体返回 Err，不提交元数据。
+        let conc = cfg.upload_concurrency.max(1).min(tasks.len());
+        let per_thread = tasks.len().div_ceil(conc);
+        let mut first_err: Option<String> = None;
+        std::thread::scope(|sc| {
+            let mut handles = Vec::new();
+            for batch in tasks.chunks(per_thread) {
+                if batch.is_empty() {
+                    continue;
+                }
+                handles.push(sc.spawn(move || {
+                    for (hash, offset, length) in batch {
+                        let bytes = chunk::read_block(local, *offset, *length)?;
+                        client.put_block(hash, &bytes)?;
+                        throttle(cfg.upload_limit_bps, bytes.len());
+                    }
+                    Ok::<(), anyhow::Error>(())
+                }));
+            }
+            for h in handles {
+                if let Err(e) = h
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("upload thread panicked")))
+                {
+                    if first_err.is_none() {
+                        first_err = Some(e.to_string());
+                    }
+                }
+            }
+        });
+        if let Some(e) = first_err {
+            bail!("upload missing blocks failed: {e}");
         }
     }
     let remote_m = client.manifest(remote, None)?;

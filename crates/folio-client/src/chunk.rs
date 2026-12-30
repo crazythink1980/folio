@@ -7,9 +7,7 @@ use fastcdc::v2020::FastCDC;
 
 use crate::dto::ChunkRefDto;
 
-const MIN: usize = 16 * 1024;
-const AVG: usize = 64 * 1024;
-const MAX: usize = 256 * 1024;
+use folio_domain::cdc::{CDC_AVG_SIZE as AVG, CDC_MAX_SIZE as MAX, CDC_MIN_SIZE as MIN};
 
 /// 有界内存流式 CDC（同服务端策略）。
 pub struct StreamingCdc {

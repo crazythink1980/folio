@@ -2,6 +2,7 @@
 //!
 //! 不依赖任何存储 / Web / 数据库 crate，只定义纯领域契约与基础设施类型。
 
+pub mod cdc;
 pub mod config;
 pub mod error;
 pub mod model;

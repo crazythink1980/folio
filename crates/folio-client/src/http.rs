@@ -36,6 +36,8 @@ pub struct SyncClient {
     tls: Option<Arc<ClientConfig>>,
     /// 服务器登录响应给出的根路径（隔离模式为 `/用户名`）；未登录时为 None（按 `/` 用）。
     remote_root: Mutex<Option<String>>,
+    /// 持久连接（keep-alive）；用 Mutex 串行化访问，连接失效时自动重连。
+    conn: Mutex<Option<Box<dyn ReadWrite>>>,
 }
 
 fn basic_header(user: &str, pass: &str) -> String {
@@ -45,8 +47,26 @@ fn basic_header(user: &str, pass: &str) -> String {
     )
 }
 
+/// 从流中读一行（以 \r\n 或 \n 结束，去掉换行符）。
+fn read_line(s: &mut dyn ReadWrite, out: &mut Vec<u8>) -> Result<()> {
+    let mut byte = [0u8; 1];
+    loop {
+        s.read_exact(&mut byte).context("read byte")?;
+        if byte[0] == b'\n' {
+            if out.last() == Some(&b'\r') {
+                out.pop();
+            }
+            return Ok(());
+        }
+        out.push(byte[0]);
+        if out.len() > 64 * 1024 {
+            bail!("response header line too long");
+        }
+    }
+}
+
 /// 传输层抽象：明文 TcpStream 或 rustls TLS 流。
-trait ReadWrite: Read + Write {}
+trait ReadWrite: Read + Write + Send {}
 impl ReadWrite for TcpStream {}
 impl ReadWrite for StreamOwned<ClientConnection, TcpStream> {}
 
@@ -122,6 +142,7 @@ impl SyncClient {
             creds,
             tls,
             remote_root: Mutex::new(None),
+            conn: Mutex::new(None),
         };
         // 有账号密码时，尝试登录换会话 token（失败则保留 Basic 回退）。
         if client.creds.is_some() {
@@ -213,7 +234,48 @@ impl SyncClient {
         ctype: Option<&str>,
         auth_override: Option<&str>,
     ) -> Result<(u16, Vec<u8>)> {
-        let mut s = self.connect()?;
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("connection lock poisoned"))?;
+        if guard.is_none() {
+            *guard = Some(self.connect()?);
+        }
+        // 一次请求失败（连接过期/被服务端关闭）→ 丢弃连接、重连重试一次。
+        let res = self.exchange(
+            guard.as_mut().unwrap().as_mut(),
+            method,
+            path,
+            body,
+            ctype,
+            auth_override,
+        );
+        match res {
+            Ok(v) => Ok(v),
+            Err(_) => {
+                *guard = Some(self.connect()?);
+                self.exchange(
+                    guard.as_mut().unwrap().as_mut(),
+                    method,
+                    path,
+                    body,
+                    ctype,
+                    auth_override,
+                )
+            }
+        }
+    }
+
+    /// 在给定连接上发一个 keep-alive 请求并按 Content-Length 精确读响应体。
+    fn exchange(
+        &self,
+        s: &mut dyn ReadWrite,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        ctype: Option<&str>,
+        auth_override: Option<&str>,
+    ) -> Result<(u16, Vec<u8>)> {
         let auth = auth_override
             .map(|a| format!("Authorization: {a}\r\n"))
             .unwrap_or_default();
@@ -222,7 +284,7 @@ impl SyncClient {
             .unwrap_or_default();
         let len = body.map(|b| b.len()).unwrap_or(0);
         let head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\n{auth}{ct}Connection: close\r\nContent-Length: {len}\r\n\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\n{auth}{ct}Connection: keep-alive\r\nContent-Length: {len}\r\n\r\n",
             self.host, self.port
         );
         let mut buf = head.into_bytes();
@@ -230,21 +292,31 @@ impl SyncClient {
             buf.extend_from_slice(b);
         }
         s.write_all(&buf).context("send request")?;
-        let mut resp = Vec::new();
-        s.read_to_end(&mut resp).context("read response")?;
-        let pos = resp
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| anyhow::anyhow!("malformed response"))?;
-        let head = String::from_utf8_lossy(&resp[..pos]).to_string();
-        let body = resp[pos + 4..].to_vec();
-        let status = head
-            .lines()
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
-            .and_then(|s| s.parse::<u16>().ok())
-            .ok_or_else(|| anyhow::anyhow!("bad status line"))?;
-        Ok((status, body))
+        // 逐行读状态行与响应头，直到空行。
+        let mut line = Vec::new();
+        let mut status: Option<u16> = None;
+        let mut content_len: usize = 0;
+        loop {
+            line.clear();
+            read_line(s, &mut line).context("read response header")?;
+            if line.is_empty() {
+                break;
+            }
+            let text = String::from_utf8_lossy(&line);
+            if status.is_none() {
+                status = text.split_whitespace().nth(1).and_then(|x| x.parse().ok());
+            } else if let Some((k, v)) = text.split_once(':') {
+                if k.eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        let status = status.ok_or_else(|| anyhow::anyhow!("bad status line"))?;
+        let mut resp_body = vec![0u8; content_len];
+        if content_len > 0 {
+            s.read_exact(&mut resp_body).context("read response body")?;
+        }
+        Ok((status, resp_body))
     }
 
     /// 拉 manifest。
