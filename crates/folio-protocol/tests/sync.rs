@@ -130,6 +130,7 @@ async fn concurrent_commit_cas_one_wins() {
     let req = CommitRequest {
         parent_version: v1,
         chunk_list: manifest.chunk_list.clone(),
+        delete: false,
     };
     // 两个并发 commit，parent 都 = v1 → 只能一个成功。
     let (r1, r2) = tokio::join!(

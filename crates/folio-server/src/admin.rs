@@ -33,6 +33,8 @@ use folio_domain::{Config, FolioError};
 const ADMIN_DDL: &str = "CREATE TABLE IF NOT EXISTS users_cache (\
         username TEXT PRIMARY KEY, display_name TEXT, quota_bytes INTEGER, synced_at INTEGER NOT NULL, \
         groups TEXT, last_synced_at INTEGER);\
+    CREATE TABLE IF NOT EXISTS trash (\
+        file_id INTEGER PRIMARY KEY, path TEXT NOT NULL, deleted_at INTEGER NOT NULL, version_id INTEGER NOT NULL);\
     CREATE TABLE IF NOT EXISTS audit_log (\
         id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, actor TEXT NOT NULL, \
         action TEXT NOT NULL, target TEXT, detail TEXT);\
@@ -261,6 +263,26 @@ impl AdminState {
         Ok(())
     }
 
+    /// 列出回收站（墓碑版本）。
+    async fn list_trash(&self) -> Result<Value, FolioError> {
+        let rows = sqlx::query(
+            "SELECT file_id, path, deleted_at, version_id FROM trash ORDER BY deleted_at DESC",
+        )
+        .fetch_all(&self.folio)
+        .await
+        .map_err(map_err)?;
+        let mut items = Vec::with_capacity(rows.len());
+        for r in rows {
+            items.push(json!({
+                "file_id": r.try_get::<i64, _>("file_id").map_err(map_err)?,
+                "path": r.try_get::<String, _>("path").map_err(map_err)?,
+                "deleted_at": r.try_get::<i64, _>("deleted_at").map_err(map_err)?,
+                "version_id": r.try_get::<i64, _>("version_id").map_err(map_err)?,
+            }));
+        }
+        Ok(json!({ "trash": items }))
+    }
+
     async fn list_audit(&self, query: &BTreeMap<String, String>) -> Result<Value, FolioError> {
         let limit: i64 = query
             .get("limit")
@@ -340,6 +362,10 @@ impl AdminState {
                     Err(e) => server_err(e),
                 }
             }
+            (&Method::GET, ["admin", "trash"]) => match self.list_trash().await {
+                Ok(v) => (StatusCode::OK, v),
+                Err(e) => server_err(e),
+            },
             (&Method::GET, ["admin", "audit"]) => match self.list_audit(query).await {
                 Ok(v) => (StatusCode::OK, v),
                 Err(e) => server_err(e),

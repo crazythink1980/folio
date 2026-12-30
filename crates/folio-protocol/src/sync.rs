@@ -55,6 +55,9 @@ pub struct Manifest {
     pub size: u64,
     /// 块清单。
     pub chunk_list: Vec<ChunkRefDto>,
+    /// 是否为删除墓碑（对端据此同步删除）。
+    #[serde(default)]
+    pub deleted: bool,
 }
 
 /// commit 请求。
@@ -62,8 +65,11 @@ pub struct Manifest {
 pub struct CommitRequest {
     /// 客户端上次看到的 master 版本号（无版本为 0）。
     pub parent_version: i64,
-    /// 新内容清单。
+    /// 新内容清单（delete 时可空）。
     pub chunk_list: Vec<ChunkRefDto>,
+    /// 为 true 时把该路径提交为“删除墓碑版本”（需 parent_version 匹配当前 master）。
+    #[serde(default)]
+    pub delete: bool,
 }
 
 /// blocks/missing 请求与响应。
@@ -219,6 +225,7 @@ impl SyncService {
                 version_id: 0,
                 size: 0,
                 chunk_list: Vec::new(),
+                deleted: false,
             }),
             Some(file) => {
                 let v = if let Some(vid) = version {
@@ -243,6 +250,7 @@ impl SyncService {
                                 version_id: 0,
                                 size: 0,
                                 chunk_list: Vec::new(),
+                                deleted: false,
                             });
                         }
                     }
@@ -252,6 +260,7 @@ impl SyncService {
                     version_id: v.id.0,
                     size: v.size,
                     chunk_list: v.chunk_list.iter().map(chunk_to_dto).collect(),
+                    deleted: v.deleted,
                 })
             }
         }
@@ -261,9 +270,25 @@ impl SyncService {
     /// [`SyncError::Conflict`]。文件不存在且 `parent_version==0` 时创建文件+首版本。
     pub async fn commit(&self, path: &str, req: &CommitRequest) -> Result<i64, SyncError> {
         let segs = segments(path);
-        let cl = dto_to_chunklist(&req.chunk_list)?;
         // 块先持久（组 fsync）再提交元数据，保证不丢已提交数据、不引用缺失块。
         self.blocks.sync().map_err(SyncError::from)?;
+        if req.delete {
+            let file = resolve(&*self.meta, &segs)
+                .await?
+                .ok_or(SyncError::NotFound)?;
+            return match self
+                .meta
+                .delete_version_cas(file.id, req.parent_version, Some("sync delete".into()))
+                .await
+            {
+                Ok(v) => Ok(v.id.0),
+                Err(CommitError::Conflict { current_version }) => {
+                    Err(SyncError::Conflict { current_version })
+                }
+                Err(CommitError::Other(e)) => Err(SyncError::Backend(e)),
+            };
+        }
+        let cl = dto_to_chunklist(&req.chunk_list)?;
         match resolve(&*self.meta, &segs).await? {
             Some(file) => {
                 match self
@@ -388,23 +413,36 @@ impl SyncService {
                     size: 0,
                 });
             } else {
-                let (version_id, size) = match self
+                match self
                     .meta
                     .get_manifest(c.id)
                     .await
                     .map_err(SyncError::from)?
                 {
-                    Some(v) => (v.id.0, v.size),
-                    None => (0, 0),
-                };
-                out.push(ListEntry {
-                    name: c.name,
-                    kind: "file".to_string(),
-                    version_id,
-                    size,
-                });
+                    Some(v) if !v.deleted => out.push(ListEntry {
+                        name: c.name,
+                        kind: "file".to_string(),
+                        version_id: v.id.0,
+                        size: v.size,
+                    }),
+                    _ => {}
+                }
             }
         }
         Ok(out)
+    }
+
+    /// 恢复回收站中被删除的文件（删除最新墓碑版本，旧块仍在）。
+    pub async fn restore(&self, path: &str) -> Result<i64, SyncError> {
+        let segs = segments(path);
+        let file = resolve(&*self.meta, &segs)
+            .await?
+            .ok_or(SyncError::NotFound)?;
+        let v = self
+            .meta
+            .restore_deleted(file.id)
+            .await
+            .map_err(SyncError::from)?;
+        Ok(v.id.0)
     }
 }

@@ -325,6 +325,9 @@ pub fn pull_dir(
         }
         let remote = join_remote(remote_root, &e.name);
         let local = local_root.join(&e.name);
+        if state.has_local_delete(&remote)? {
+            continue; // 本地主动删除，等待 push 墓碑，不从远端拉回
+        }
         match state.get(&remote)? {
             None => {
                 // 本地有、无同步状态 → 可能本地新增；交给 push（会走冲突副本），不覆盖。

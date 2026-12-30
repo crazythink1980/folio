@@ -24,6 +24,9 @@ pub struct Manifest {
     pub size: u64,
     /// 块清单。
     pub chunk_list: Vec<ChunkRefDto>,
+    /// 是否为删除墓碑。
+    #[serde(default)]
+    pub deleted: bool,
 }
 
 /// commit 请求。
@@ -33,6 +36,9 @@ pub struct CommitRequest {
     pub parent_version: i64,
     /// 块清单。
     pub chunk_list: Vec<ChunkRefDto>,
+    /// true=提交删除墓碑版本。
+    #[serde(default)]
+    pub delete: bool,
 }
 
 /// blocks/missing 请求。

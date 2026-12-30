@@ -11,6 +11,9 @@ use crate::model::{BlockHash, ChunkList, File, FileId, Version, VersionId};
 /// `Send` 的装箱 Future，用作异步 trait 方法返回类型（std-only、dyn 兼容）。
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// 回收站条目：`(file_id, path, deleted_at, version_id)`。
+pub type TrashEntry = (FileId, String, i64, i64);
+
 /// 乐观并发提交错误。
 #[derive(Debug)]
 pub enum CommitError {
@@ -165,4 +168,19 @@ pub trait MetadataStore: Send + Sync {
 
     /// 释放之前通过 [`MetadataStore::try_reserve_upload`] 建立的路径预约。
     fn release_upload<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), FolioError>>;
+
+    /// 乐观并发地提交一个“删除墓碑版本”（父版本校验通过才写，不物理删除文件与块）。
+    /// 返回墓碑版本号；冲突返回 [`CommitError::Conflict`]。
+    fn delete_version_cas(
+        &self,
+        file_id: FileId,
+        parent_version: i64,
+        comment: Option<String>,
+    ) -> BoxFuture<'_, Result<Version, CommitError>>;
+
+    /// 恢复被删除的文件：删除最新墓碑版本，使前一版本重新成为当前版本。
+    fn restore_deleted(&self, file_id: FileId) -> BoxFuture<'_, Result<Version, FolioError>>;
+
+    /// 列出回收站（墓碑）条目 `(file_id, path, deleted_at, version_id)`。
+    fn list_trash(&self) -> BoxFuture<'_, Result<Vec<TrashEntry>, FolioError>>;
 }

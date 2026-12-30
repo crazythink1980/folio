@@ -27,7 +27,9 @@ impl StateStore {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS sync_state (\
                 path TEXT PRIMARY KEY, version_id INTEGER NOT NULL, \
-                content_hash TEXT NOT NULL, updated_at INTEGER NOT NULL);",
+                content_hash TEXT NOT NULL, updated_at INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS local_deletions (
+                path TEXT PRIMARY KEY, parent_version INTEGER NOT NULL, deleted_at INTEGER NOT NULL);",
         )
         .context("init sync_state schema")?;
         Ok(Self {
@@ -68,6 +70,48 @@ impl StateStore {
             params![path, version_id, content_hash],
         )?;
         Ok(())
+    }
+
+    /// 记录本地删除（待推送到远端），parent_version 为删除前已知远端版本。
+    pub fn mark_local_delete(&self, path: &str, parent_version: i64) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO local_deletions(path, parent_version, deleted_at) VALUES (?1, ?2, strftime('%s','now')) \
+             ON CONFLICT(path) DO UPDATE SET parent_version = excluded.parent_version",
+            params![path, parent_version],
+        )?;
+        Ok(())
+    }
+
+    /// 待推送的本地删除列表（路径 → parent_version）。
+    pub fn pending_deletes(&self) -> Result<Vec<(String, i64)>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare("SELECT path, parent_version FROM local_deletions")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// 删除推送成功后清除墓碑及 sync_state。
+    pub fn clear_local_delete(&self, path: &str) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute("DELETE FROM local_deletions WHERE path = ?1", params![path])?;
+        conn.execute("DELETE FROM sync_state WHERE path = ?1", params![path])?;
+        Ok(())
+    }
+
+    /// 该路径是否有待推送的本地删除墓碑。
+    pub fn has_local_delete(&self, path: &str) -> Result<bool> {
+        let conn = self.lock()?;
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM local_deletions WHERE path = ?1",
+            params![path],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
     }
 
     /// 删除某路径的状态（远端已删除时清理）。

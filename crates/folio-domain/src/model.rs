@@ -151,6 +151,8 @@ pub struct Version {
     pub created_at: i64,
     /// 可选备注。
     pub comment: Option<String>,
+    /// 是否为删除墓碑版本（无内容，仅用于同步删除传播）。
+    pub deleted: bool,
 }
 
 #[cfg(test)]

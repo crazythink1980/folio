@@ -6,7 +6,7 @@
 //! 桌面能力（托盘 / 配置向导 / 系统通知）在 `--features desktop` 下启用；本仓 CI 为无 GUI 环境，
 //! 默认 features 为空（纯 daemon）。系统通知见 `notify()`。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -141,15 +141,37 @@ fn read_secret(cfg_path: &std::path::Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn remote_to_local(root_dir: &Path, remote_root: &str, remote: &str) -> PathBuf {
+    let base = remote_root.trim_end_matches('/');
+    let rel = if base.is_empty() {
+        remote.trim_start_matches('/')
+    } else {
+        remote
+            .strip_prefix(base)
+            .unwrap_or(remote)
+            .trim_start_matches('/')
+    };
+    root_dir.join(rel)
+}
+
 fn run_cycle(ctx: &Ctx) -> Result<()> {
     let host = hostname();
-    // 远端根：配置 `remote_root` 优先；否则用登录响应给的 root（隔离模式为 /<用户名>）；否则 /
     let root = ctx
         .cfg
         .remote_root
         .clone()
         .unwrap_or_else(|| ctx.client.remote_root());
-    // 1) pull：用 /list 发现远端新建 / 更新 / 删除（先 pull，避免本地旧副本把远端已删文件“复活”）
+
+    // 0) 检测本地删除：sync_state 有记录且本地文件不存在 → 记入本地删除墓碑，等待推送。
+    for (remote, st) in ctx.state.all()? {
+        let local = remote_to_local(&ctx.cfg.local_dir, &root, &remote);
+        if !local.exists() && !ctx.state.has_local_delete(&remote)? {
+            ctx.state.mark_local_delete(&remote, st.version_id)?;
+            tracing::info!(%remote, "local deletion detected");
+        }
+    }
+
+    // 1) pull：用 /list 发现远端新建 / 更新 / 删除
     let summary = engine::pull_tree(&ctx.client, &ctx.state, &ctx.cfg.local_dir, &root, &ctx.cfg)?;
     if summary.downloaded > 0 {
         tracing::info!(downloaded = summary.downloaded, "pulled remote changes");
@@ -173,6 +195,19 @@ fn run_cycle(ctx: &Ctx) -> Result<()> {
             &ctx.cfg.local_dir,
         );
     }
+    // 1.5) push 本地删除墓碑（乐观并发；冲突时保留墓碑下轮重试，不静默覆盖）
+    for (remote, parent) in ctx.state.pending_deletes()? {
+        match ctx.client.delete(&remote, parent)? {
+            folio_client::http::CommitOutcome::Known(_) => {
+                ctx.state.clear_local_delete(&remote)?;
+                tracing::info!(%remote, "deleted remotely");
+            }
+            folio_client::http::CommitOutcome::Conflict(_) => {
+                tracing::warn!(%remote, "delete conflict; retrying next cycle");
+            }
+        }
+    }
+
     // 2) push：本地新增/改动
     let results = engine::push_dir(
         &ctx.client,

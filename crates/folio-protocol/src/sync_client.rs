@@ -198,6 +198,7 @@ pub async fn sync_push<T: SyncTransport>(
                 CommitRequest {
                     parent_version: 0,
                     chunk_list: chunks.clone(),
+                    delete: false,
                 },
             )
             .await?;
@@ -227,6 +228,7 @@ pub async fn sync_push<T: SyncTransport>(
                 CommitRequest {
                     parent_version: remote_manifest.version_id,
                     chunk_list: chunks.clone(),
+                    delete: false,
                 },
             )
             .await
@@ -252,6 +254,7 @@ pub async fn sync_push<T: SyncTransport>(
             CommitRequest {
                 parent_version: 0,
                 chunk_list: chunks,
+                delete: false,
             },
         )
         .await?;

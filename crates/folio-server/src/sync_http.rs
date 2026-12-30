@@ -237,6 +237,20 @@ async fn handle(state: &SyncHttp, req: Request<Incoming>) -> Response<Full<Bytes
         };
     }
 
+    // POST /restore?path= ：恢复回收站中被删除的文件
+    if parts.method == Method::POST && path == "/restore" {
+        let Some(p) = query.get("path") else {
+            return json_resp(StatusCode::BAD_REQUEST, json!({ "error": "missing path" }));
+        };
+        if let Some(resp) = path_allowed(p) {
+            return resp;
+        }
+        return match state.service.restore(p).await {
+            Ok(v) => json_resp(StatusCode::OK, json!({ "version_id": v })),
+            Err(e) => sync_err(e),
+        };
+    }
+
     // GET /list —— 目录直接子项（pull 远端发现）
     if parts.method == Method::GET && path == "/list" {
         let p = query

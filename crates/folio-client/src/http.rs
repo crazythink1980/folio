@@ -337,6 +337,7 @@ impl SyncClient {
         let req = CommitRequest {
             parent_version: parent,
             chunk_list: chunks.to_vec(),
+            delete: false,
         };
         let body = serde_json::to_vec(&req)?;
         let q = format!("/commit?path={}", urlencode(path));
@@ -386,6 +387,42 @@ impl SyncClient {
             bail!("put_block {}: {}", st, String::from_utf8_lossy(&b));
         }
         Ok(())
+    }
+
+    /// 提交删除墓碑（parent 必须与远端当前 master 一致）。
+    pub fn delete(&self, path: &str, parent: i64) -> Result<CommitOutcome> {
+        let req = CommitRequest {
+            parent_version: parent,
+            chunk_list: Vec::new(),
+            delete: true,
+        };
+        let body = serde_json::to_vec(&req)?;
+        let q = format!("/commit?path={}", urlencode(path));
+        let (st, b) = self.request("POST", &q, Some(&body), Some("application/json"))?;
+        match st {
+            200 => {
+                let v: serde_json::Value = serde_json::from_slice(&b)?;
+                Ok(CommitOutcome::Known(v["version_id"].as_i64().unwrap_or(0)))
+            }
+            409 => {
+                let v: serde_json::Value = serde_json::from_slice(&b).unwrap_or_default();
+                Ok(CommitOutcome::Conflict(
+                    v["current_version"].as_i64().unwrap_or(0),
+                ))
+            }
+            _ => bail!("delete {}: {}", st, String::from_utf8_lossy(&b)),
+        }
+    }
+
+    /// 恢复回收站中被删除的文件。
+    pub fn restore(&self, path: &str) -> Result<i64> {
+        let q = format!("/restore?path={}", urlencode(path));
+        let (st, b) = self.request("POST", &q, Some(&[]), None)?;
+        if st != 200 {
+            bail!("restore {}: {}", st, String::from_utf8_lossy(&b));
+        }
+        let v: serde_json::Value = serde_json::from_slice(&b)?;
+        Ok(v["version_id"].as_i64().unwrap_or(0))
     }
 
     /// 下载块。

@@ -15,7 +15,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePo
 
 use folio_domain::{
     BlockHash, BoxFuture, ChunkList, ChunkRef, CommitError, File, FileId, FolioError,
-    MetadataStore, Version, VersionId,
+    MetadataStore, TrashEntry, Version, VersionId,
 };
 
 /// 全部迁移（按顺序应用）。新增迁移时在 `migrations/` 落文件并在此追加。
@@ -29,6 +29,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0004_ad_sync.sql",
         include_str!("../migrations/0004_ad_sync.sql"),
+    ),
+    (
+        "0005_tombstones.sql",
+        include_str!("../migrations/0005_tombstones.sql"),
     ),
 ];
 
@@ -288,6 +292,7 @@ impl MetadataStore for SqliteMetadataStore {
                 chunk_list,
                 created_at,
                 comment,
+                deleted: false,
             })
         })
     }
@@ -360,6 +365,7 @@ impl MetadataStore for SqliteMetadataStore {
                 chunk_list,
                 created_at,
                 comment,
+                deleted: false,
             };
             Ok((file, version))
         })
@@ -410,7 +416,7 @@ impl MetadataStore for SqliteMetadataStore {
     fn get_manifest(&self, file_id: FileId) -> BoxFuture<'_, Result<Option<Version>, FolioError>> {
         Box::pin(async move {
             let row = sqlx::query(
-                "SELECT id, size, created_at, comment FROM versions \
+                "SELECT id, size, created_at, comment, deleted FROM versions \
                  WHERE file_id = ? ORDER BY id DESC LIMIT 1",
             )
             .bind(file_id.0)
@@ -427,6 +433,7 @@ impl MetadataStore for SqliteMetadataStore {
             let comment = row
                 .try_get::<Option<String>, _>("comment")
                 .map_err(db_err)?;
+            let deleted = row.try_get::<i64, _>("deleted").map_err(db_err)? != 0;
 
             let chunk_rows = sqlx::query(
                 "SELECT hash, offset, length FROM chunks WHERE version_id = ? ORDER BY seq ASC",
@@ -459,6 +466,7 @@ impl MetadataStore for SqliteMetadataStore {
                 chunk_list,
                 created_at,
                 comment,
+                deleted,
             }))
         })
     }
@@ -519,7 +527,7 @@ impl MetadataStore for SqliteMetadataStore {
     fn list_versions(&self, file_id: FileId) -> BoxFuture<'_, Result<Vec<Version>, FolioError>> {
         Box::pin(async move {
             let rows = sqlx::query(
-                "SELECT id, size, created_at, comment FROM versions \
+                "SELECT id, size, created_at, comment, deleted FROM versions \
                  WHERE file_id = ? ORDER BY id ASC",
             )
             .bind(file_id.0)
@@ -534,6 +542,7 @@ impl MetadataStore for SqliteMetadataStore {
                 let comment = row
                     .try_get::<Option<String>, _>("comment")
                     .map_err(db_err)?;
+                let deleted = row.try_get::<i64, _>("deleted").map_err(db_err)? != 0;
                 let chunk_list = load_chunks(&self.pool, vid).await?;
                 out.push(Version {
                     id: VersionId(vid),
@@ -542,6 +551,7 @@ impl MetadataStore for SqliteMetadataStore {
                     chunk_list,
                     created_at,
                     comment,
+                    deleted,
                 });
             }
             Ok(out)
@@ -621,6 +631,246 @@ impl MetadataStore for SqliteMetadataStore {
             Ok(())
         })
     }
+
+    fn delete_version_cas(
+        &self,
+        file_id: FileId,
+        parent_version: i64,
+        comment: Option<String>,
+    ) -> BoxFuture<'_, Result<Version, CommitError>> {
+        Box::pin(async move {
+            let mut conn = self
+                .pool
+                .acquire()
+                .await
+                .map_err(|e| CommitError::Other(db_err(e)))?;
+            sqlx::query("BEGIN IMMEDIATE")
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| CommitError::Other(db_err(e)))?;
+            let res =
+                delete_tombstone_inner(&mut conn, file_id, parent_version, comment.as_deref())
+                    .await;
+            match res {
+                Ok(v) => {
+                    sqlx::query("COMMIT")
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(|e| CommitError::Other(db_err(e)))?;
+                    Ok(v)
+                }
+                Err(e) => {
+                    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                    Err(e)
+                }
+            }
+        })
+    }
+
+    fn restore_deleted(&self, file_id: FileId) -> BoxFuture<'_, Result<Version, FolioError>> {
+        Box::pin(async move {
+            let mut conn = self.pool.acquire().await.map_err(db_err)?;
+            sqlx::query("BEGIN IMMEDIATE")
+                .execute(&mut *conn)
+                .await
+                .map_err(db_err)?;
+            // 删除最新墓碑版本；前一个版本自动成为 HEAD。
+            let tomb: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM versions WHERE file_id = ? AND deleted = 1 ORDER BY id DESC LIMIT 1",
+            )
+            .bind(file_id.0)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(db_err)?;
+            let res = match tomb {
+                Some(tid) => {
+                    sqlx::query("DELETE FROM trash WHERE version_id = ?")
+                        .bind(tid)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(db_err)?;
+                    sqlx::query("DELETE FROM versions WHERE id = ?")
+                        .bind(tid)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(db_err)?;
+                    let head = load_head_version(&mut conn, file_id).await?;
+                    Ok(head)
+                }
+                None => Err(FolioError::metadata("file is not deleted")),
+            };
+            if res.is_ok() {
+                sqlx::query("COMMIT")
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(db_err)?;
+            } else {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            }
+            res
+        })
+    }
+
+    fn list_trash(&self) -> BoxFuture<'_, Result<Vec<TrashEntry>, FolioError>> {
+        Box::pin(async move {
+            let rows = sqlx::query(
+                "SELECT file_id, path, deleted_at, version_id FROM trash ORDER BY deleted_at DESC",
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
+            let mut out = Vec::with_capacity(rows.len());
+            for r in rows {
+                out.push((
+                    FileId(r.try_get::<i64, _>("file_id").map_err(db_err)?),
+                    r.try_get::<String, _>("path").map_err(db_err)?,
+                    r.try_get::<i64, _>("deleted_at").map_err(db_err)?,
+                    r.try_get::<i64, _>("version_id").map_err(db_err)?,
+                ));
+            }
+            Ok(out)
+        })
+    }
+}
+
+async fn delete_tombstone_inner(
+    conn: &mut sqlx::SqliteConnection,
+    file_id: FileId,
+    parent_version: i64,
+    comment: Option<&str>,
+) -> Result<Version, CommitError> {
+    let current: i64 =
+        sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM versions WHERE file_id = ?")
+            .bind(file_id.0)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|e| CommitError::Other(db_err(e)))?;
+    if current != parent_version {
+        return Err(CommitError::Conflict {
+            current_version: current,
+        });
+    }
+    let created_at = now();
+    let res = sqlx::query(
+        "INSERT INTO versions(file_id, size, created_at, comment, deleted) VALUES (?, 0, ?, ?, 1)",
+    )
+    .bind(file_id.0)
+    .bind(created_at)
+    .bind(comment)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| CommitError::Other(db_err(e)))?;
+    let vid = res.last_insert_rowid();
+    // 记录路径（供回收站/审计）
+    let path = path_for_file(conn, file_id).await.unwrap_or_default();
+    sqlx::query("INSERT INTO trash(file_id, path, deleted_at, version_id) VALUES (?, ?, ?, ?)")
+        .bind(file_id.0)
+        .bind(&path)
+        .bind(created_at)
+        .bind(vid)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| CommitError::Other(db_err(e)))?;
+    Ok(Version {
+        id: VersionId(vid),
+        file_id,
+        size: 0,
+        chunk_list: ChunkList::new(),
+        created_at,
+        comment: comment.map(|s| s.to_string()),
+        deleted: true,
+    })
+}
+
+async fn path_for_file(
+    conn: &mut sqlx::SqliteConnection,
+    file_id: FileId,
+) -> Result<String, FolioError> {
+    let mut cur = file_id;
+    let mut parts = Vec::new();
+    for _ in 0..64 {
+        let row = sqlx::query("SELECT name, parent_id FROM files WHERE id = ?")
+            .bind(cur.0)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(db_err)?;
+        match row {
+            Some(r) => {
+                parts.push(r.try_get::<String, _>("name").map_err(db_err)?);
+                match r.try_get::<Option<i64>, _>("parent_id").map_err(db_err)? {
+                    Some(p) => cur = FileId(p),
+                    None => break,
+                }
+            }
+            None => break,
+        }
+    }
+    parts.reverse();
+    Ok(format!("/{}", parts.join("/")))
+}
+
+async fn load_head_version(
+    conn: &mut sqlx::SqliteConnection,
+    file_id: FileId,
+) -> Result<Version, FolioError> {
+    let row = sqlx::query(
+        "SELECT id, size, created_at, comment, deleted FROM versions \
+         WHERE file_id = ? ORDER BY id DESC LIMIT 1",
+    )
+    .bind(file_id.0)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    let Some(row) = row else {
+        return Ok(Version {
+            id: VersionId(0),
+            file_id,
+            size: 0,
+            chunk_list: ChunkList::new(),
+            created_at: 0,
+            comment: None,
+            deleted: true,
+        });
+    };
+    let vid = row.try_get::<i64, _>("id").map_err(db_err)?;
+    Ok(Version {
+        id: VersionId(vid),
+        file_id,
+        size: row.try_get::<i64, _>("size").map_err(db_err)? as u64,
+        chunk_list: load_chunks_from(conn, vid).await?,
+        created_at: row.try_get::<i64, _>("created_at").map_err(db_err)?,
+        comment: row
+            .try_get::<Option<String>, _>("comment")
+            .map_err(db_err)?,
+        deleted: row.try_get::<i64, _>("deleted").map_err(db_err)? != 0,
+    })
+}
+
+async fn load_chunks_from(
+    conn: &mut sqlx::SqliteConnection,
+    version_id: i64,
+) -> Result<ChunkList, FolioError> {
+    let rows = sqlx::query(
+        "SELECT hash, offset, length FROM chunks WHERE version_id = ? ORDER BY seq ASC",
+    )
+    .bind(version_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    let mut cl = ChunkList::new();
+    for row in rows {
+        let h = row.try_get::<Vec<u8>, _>("hash").map_err(db_err)?;
+        let raw: [u8; 32] = h
+            .as_slice()
+            .try_into()
+            .map_err(|_| FolioError::metadata("corrupt chunk hash length"))?;
+        cl.push(ChunkRef::new(
+            BlockHash::from_bytes(raw),
+            row.try_get::<i64, _>("offset").map_err(db_err)? as u64,
+            row.try_get::<i64, _>("length").map_err(db_err)? as u32,
+        ));
+    }
+    Ok(cl)
 }
 
 /// 读取某版本的全部块引用（按 seq 升序）。
@@ -747,6 +997,7 @@ async fn commit_cas_inner(
         chunk_list: chunk_list.clone(),
         created_at,
         comment: comment.map(|s| s.to_string()),
+        deleted: false,
     })
 }
 
