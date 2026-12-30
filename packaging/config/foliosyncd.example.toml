@@ -8,3 +8,6 @@ upload_limit_bps   = 0
 download_limit_bps = 0
 upload_concurrency = 4
 # ca_cert = "/home/USER/.config/foliosyncd/ca.crt"
+# 隔离模式下可不填：登录响应返回 root=/<用户名>，客户端自动使用；
+# 也可显式指定 remote_root = "/alice" 覆盖。
+# remote_root = "/alice"

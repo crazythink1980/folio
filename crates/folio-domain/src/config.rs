@@ -120,6 +120,10 @@ pub struct Config {
     pub ldap: Option<LdapSettings>,
     /// 登录会话 token 有效期（秒；ldap 模式）。默认 43200（12h）。
     pub session_ttl_secs: u64,
+    /// 每用户隔离：启用后每个认证用户只能访问 `/<username>/**`（WebDAV 与同步 API）。
+    pub isolate_users: bool,
+    /// 不受隔离限制的管理员用户名列表。
+    pub admin_users: Vec<String>,
 }
 
 impl Default for Config {
@@ -138,6 +142,8 @@ impl Default for Config {
             tls_key: None,
             ldap: None,
             session_ttl_secs: 43_200,
+            isolate_users: false,
+            admin_users: Vec::new(),
         }
     }
 }
@@ -226,6 +232,17 @@ impl Config {
         if let Ok(v) = env::var("FOLIO_LDAP_BIND_PW") {
             touched = true;
             ldap.bind_pw = Some(v);
+        }
+        if let Ok(v) = env::var("FOLIO_ISOLATE_USERS") {
+            self.isolate_users =
+                matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+        }
+        if let Ok(v) = env::var("FOLIO_ADMIN_USERS") {
+            self.admin_users = v
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
         }
         if let Ok(v) = env::var("FOLIO_SESSION_TTL_SECS") {
             if let Ok(n) = v.parse::<u64>() {

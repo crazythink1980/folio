@@ -61,13 +61,18 @@ pub fn scan_local(root: &Path, exclude: &[String]) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-fn remote_path(root: &Path, file: &Path) -> String {
+fn remote_path(root: &Path, file: &Path, remote_root: &str) -> String {
     let rel = file
         .strip_prefix(root)
         .unwrap_or(file)
         .to_string_lossy()
         .replace('\\', "/");
-    format!("/{rel}")
+    let r = remote_root.trim_end_matches('/');
+    if r.is_empty() {
+        format!("/{rel}")
+    } else {
+        format!("{r}/{rel}")
+    }
 }
 
 /// 冲突副本命名：`name (conflict from <host> <ts>).ext`。
@@ -205,10 +210,11 @@ pub fn push_dir(
     local_root: &Path,
     host: &str,
     cfg: &Config,
+    remote_root: &str,
 ) -> Result<Vec<(String, PushOutcome)>> {
     let mut results = Vec::new();
     for file in scan_local(local_root, &cfg.exclude)? {
-        let remote = remote_path(local_root, &file);
+        let remote = remote_path(local_root, &file, remote_root);
         match push_file(client, state, &file, &remote, host, cfg) {
             Ok(outcome) => results.push((remote, outcome)),
             Err(e) => return Err(anyhow!("push {remote}: {e}")),

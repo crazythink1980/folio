@@ -21,9 +21,11 @@ use serde_json::json;
 use tokio::net::TcpListener;
 
 use folio_protocol::{
-    AuthProvider, CommitRequest, Credentials, MissingRequest, MissingResponse, SessionAuth,
-    SyncError, SyncService,
+    AuthProvider, CommitRequest, Credentials, MissingRequest, MissingResponse, Principal,
+    SessionAuth, SyncError, SyncService,
 };
+
+use crate::authz::Authz;
 
 /// 同步 HTTP 服务状态。
 #[derive(Clone)]
@@ -32,6 +34,8 @@ pub struct SyncHttp {
     auth: Option<Arc<dyn AuthProvider>>,
     /// 会话认证（ldap 模式）：提供 `/auth/login`、`/auth/logout`；token 模式为 `None`。
     sessions: Option<Arc<SessionAuth>>,
+    /// 每用户隔离策略。
+    authz: Authz,
 }
 
 impl SyncHttp {
@@ -40,11 +44,13 @@ impl SyncHttp {
         service: SyncService,
         auth: Option<Arc<dyn AuthProvider>>,
         sessions: Option<Arc<SessionAuth>>,
+        authz: Authz,
     ) -> Self {
         Self {
             service,
             auth,
             sessions,
+            authz,
         }
     }
 }
@@ -133,6 +139,13 @@ async fn handle(state: &SyncHttp, req: Request<Incoming>) -> Response<Full<Bytes
         }
         match sessions.inner().authenticate(&creds) {
             Ok(principal) => {
+                let root = if state.authz.isolate {
+                    let r = state.authz.user_root(&principal);
+                    let _ = state.service.ensure_dir(&r).await;
+                    r
+                } else {
+                    "/".to_string()
+                };
                 let (token, ttl) = sessions.issue(principal.clone());
                 return json_resp(
                     StatusCode::OK,
@@ -140,6 +153,7 @@ async fn handle(state: &SyncHttp, req: Request<Incoming>) -> Response<Full<Bytes
                         "token": token,
                         "expires_in_secs": ttl.as_secs(),
                         "username": principal.username,
+                        "root": root,
                     }),
                 );
             }
@@ -160,22 +174,44 @@ async fn handle(state: &SyncHttp, req: Request<Incoming>) -> Response<Full<Bytes
         return json_resp(StatusCode::OK, json!({ "ok": true }));
     }
 
-    let authed = match &state.auth {
-        Some(a) => a.authenticate(&creds).is_ok(),
-        None => false,
+    let principal: Principal = match &state.auth {
+        Some(a) => match a.authenticate(&creds) {
+            Ok(p) => p,
+            Err(_) => {
+                return json_resp(
+                    StatusCode::UNAUTHORIZED,
+                    json!({ "error": "unauthorized (sync token missing/invalid or not configured)" }),
+                );
+            }
+        },
+        None => {
+            return json_resp(
+                StatusCode::UNAUTHORIZED,
+                json!({ "error": "unauthorized (sync token missing/invalid or not configured)" }),
+            );
+        }
     };
-    if !authed {
-        return json_resp(
-            StatusCode::UNAUTHORIZED,
-            json!({ "error": "unauthorized (sync token missing/invalid or not configured)" }),
-        );
-    }
+
+    // 每用户隔离：所有带 path 的端点都要求 path 在 /<username>/ 下。
+    let path_allowed = |p: &str| -> Option<Response<Full<Bytes>>> {
+        if state.authz.allows(&principal, p) {
+            None
+        } else {
+            Some(json_resp(
+                StatusCode::FORBIDDEN,
+                json!({ "error": "forbidden: path outside your root", "root": state.authz.user_root(&principal) }),
+            ))
+        }
+    };
 
     // GET /manifest
     if parts.method == Method::GET && path == "/manifest" {
         let Some(p) = query.get("path") else {
             return json_resp(StatusCode::BAD_REQUEST, json!({ "error": "missing path" }));
         };
+        if let Some(resp) = path_allowed(p) {
+            return resp;
+        }
         let version = query.get("version").and_then(|s| s.parse::<i64>().ok());
         return match state.service.manifest(p, version).await {
             Ok(m) => json_resp(StatusCode::OK, serde_json::to_value(m).unwrap_or_default()),
@@ -188,6 +224,9 @@ async fn handle(state: &SyncHttp, req: Request<Incoming>) -> Response<Full<Bytes
         let Some(p) = query.get("path") else {
             return json_resp(StatusCode::BAD_REQUEST, json!({ "error": "missing path" }));
         };
+        if let Some(resp) = path_allowed(p) {
+            return resp;
+        }
         let req: CommitRequest = match serde_json::from_slice(&body_bytes) {
             Ok(r) => r,
             Err(e) => return json_resp(StatusCode::BAD_REQUEST, json!({ "error": e.to_string() })),
@@ -204,6 +243,13 @@ async fn handle(state: &SyncHttp, req: Request<Incoming>) -> Response<Full<Bytes
             .get("path")
             .cloned()
             .unwrap_or_else(|| "/".to_string());
+        if let Some(resp) = path_allowed(&p) {
+            return resp;
+        }
+        // 隔离模式下，用户首次列自己的根时自动建目录。
+        if state.authz.isolate && state.authz.is_user_root(&principal, &p) {
+            let _ = state.service.ensure_dir(&p).await;
+        }
         let depth = query
             .get("depth")
             .and_then(|s| s.parse::<u32>().ok())

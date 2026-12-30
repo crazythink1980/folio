@@ -34,6 +34,8 @@ pub struct SyncClient {
     auth: Mutex<Option<String>>,
     creds: Option<(String, String)>,
     tls: Option<Arc<ClientConfig>>,
+    /// 服务器登录响应给出的根路径（隔离模式为 `/用户名`）；未登录时为 None（按 `/` 用）。
+    remote_root: Mutex<Option<String>>,
 }
 
 fn basic_header(user: &str, pass: &str) -> String {
@@ -119,6 +121,7 @@ impl SyncClient {
             auth: Mutex::new(auth),
             creds,
             tls,
+            remote_root: Mutex::new(None),
         };
         // 有账号密码时，尝试登录换会话 token（失败则保留 Basic 回退）。
         if client.creds.is_some() {
@@ -149,9 +152,23 @@ impl SyncClient {
             if let Ok(mut g) = self.auth.lock() {
                 *g = Some(format!("Bearer {tok}"));
             }
+            if let Some(root) = v.get("root").and_then(|r| r.as_str()) {
+                if let Ok(mut g) = self.remote_root.lock() {
+                    *g = Some(root.to_string());
+                }
+            }
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// 远端根路径：登录响应给出的 `root`（隔离模式 `/用户名`），否则 `/`。
+    pub fn remote_root(&self) -> String {
+        self.remote_root
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| "/".to_string())
     }
 
     /// 建立连接（按需 TLS）。

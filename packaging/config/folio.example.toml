@@ -25,3 +25,9 @@ sync_token   = "REPLACE_WITH_RANDOM"
 
 # 登录会话 token 有效期（秒；ldap 模式；默认 43200=12h）
 # session_ttl_secs = 43200
+
+# ---- 每用户隔离（auth_mode="ldap" 时）----
+# 启用后每个 AD 用户只能访问 /<username>/**（WebDAV 与同步 API 均强制）；
+# 用户根目录自动创建；admin_users 不受限制。
+# isolate_users = true
+# admin_users   = ["admin"]

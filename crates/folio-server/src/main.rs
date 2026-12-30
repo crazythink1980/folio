@@ -4,6 +4,7 @@
 //! （`sync_addr`）、Prometheus（`metrics_addr`）、后台维护任务（GC / 过期清理 / 指标）。
 
 mod admin;
+mod authz;
 mod directory;
 #[cfg(feature = "ldap")]
 mod directory_ldap;
@@ -33,6 +34,7 @@ use tokio::net::TcpListener;
 type Auth = Option<Arc<dyn AuthProvider>>;
 
 use admin::AdminState;
+use authz::Authz;
 use maintenance::MaintenanceConfig;
 use sync_http::SyncHttp;
 
@@ -112,9 +114,39 @@ fn build_auth(
     }
 }
 
+/// 从 `Destination` 头（绝对 URL 或路径）取路径部分。
+fn destination_path(dest: &str) -> String {
+    match dest.parse::<http::Uri>() {
+        Ok(u) if u.path().starts_with('/') => u.path().to_string(),
+        _ => {
+            // 兜底：去掉 scheme://host 前缀
+            let p = dest
+                .find("://")
+                .and_then(|i| dest[i + 3..].find('/').map(|j| &dest[i + 3 + j..]))
+                .unwrap_or(dest);
+            p.split('?').next().unwrap_or(p).to_string()
+        }
+    }
+}
+
+/// 确保用户根目录 `/<username>` 存在（隔离模式用）。
+async fn ensure_user_dir(meta: &Arc<dyn MetadataStore>, username: &str) {
+    if let Ok(children) = meta.list_children(None).await {
+        if children
+            .iter()
+            .any(|c| c.is_dir && c.name.eq_ignore_ascii_case(username))
+        {
+            return;
+        }
+    }
+    let _ = meta.create_file(username, None, true).await;
+}
+
 async fn dav_handle(
     dav: &DavHandler,
     auth: &Option<Arc<dyn AuthProvider>>,
+    authz: &Authz,
+    meta: &Arc<dyn MetadataStore>,
     req: http::Request<hyper::body::Incoming>,
 ) -> http::Response<dav_server::body::Body> {
     if let Some(a) = auth {
@@ -123,11 +155,34 @@ async fn dav_handle(
                 .get(http::header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok()),
         );
-        if a.authenticate(&creds).is_err() {
-            return unauthorized();
+        let principal = match a.authenticate(&creds) {
+            Ok(p) => p,
+            Err(_) => return unauthorized(),
+        };
+        // 每用户隔离：路径（及 MOVE/COPY 的 Destination）必须在 /<username>/ 下。
+        if !authz.allows(&principal, req.uri().path()) {
+            return forbidden();
+        }
+        if let Some(dest) = req
+            .headers()
+            .get("destination")
+            .and_then(|v| v.to_str().ok())
+        {
+            if !authz.allows(&principal, &destination_path(dest)) {
+                return forbidden();
+            }
+        }
+        if authz.isolate && !authz.is_admin(&principal.username) {
+            ensure_user_dir(meta, &principal.username).await;
         }
     }
     dav.handle(req).await
+}
+
+fn forbidden() -> http::Response<dav_server::body::Body> {
+    let mut r = http::Response::new(dav_server::body::Body::empty());
+    *r.status_mut() = http::StatusCode::FORBIDDEN;
+    r
 }
 
 fn unauthorized() -> http::Response<dav_server::body::Body> {
@@ -145,6 +200,8 @@ async fn serve_dav(
     listener: TcpListener,
     tls: Option<std::sync::Arc<rustls::ServerConfig>>,
     auth: Option<Arc<dyn AuthProvider>>,
+    authz: Authz,
+    meta: Arc<dyn MetadataStore>,
 ) {
     loop {
         let (stream, _) = match listener.accept().await {
@@ -154,23 +211,28 @@ async fn serve_dav(
         let dav = dav.clone();
         let tls = tls.clone();
         let auth = auth.clone();
+        let authz = authz.clone();
+        let meta = meta.clone();
         tokio::task::spawn(async move {
             if let Some(sc) = tls {
                 if let Ok(tls_stream) = tokio_rustls::TlsAcceptor::from(sc).accept(stream).await {
                     let io = TokioIo::new(tls_stream);
-                    let _ =
-                        http1::Builder::new()
-                            .serve_connection(
-                                io,
-                                service_fn(move |req| {
-                                    let dav = dav.clone();
-                                    let auth = auth.clone();
-                                    async move {
-                                        Ok::<_, Infallible>(dav_handle(&dav, &auth, req).await)
-                                    }
-                                }),
-                            )
-                            .await;
+                    let _ = http1::Builder::new()
+                        .serve_connection(
+                            io,
+                            service_fn(move |req| {
+                                let dav = dav.clone();
+                                let auth = auth.clone();
+                                let authz = authz.clone();
+                                let meta = meta.clone();
+                                async move {
+                                    Ok::<_, Infallible>(
+                                        dav_handle(&dav, &auth, &authz, &meta, req).await,
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
                 }
             } else {
                 let io = TokioIo::new(stream);
@@ -180,7 +242,13 @@ async fn serve_dav(
                         service_fn(move |req| {
                             let dav = dav.clone();
                             let auth = auth.clone();
-                            async move { Ok::<_, Infallible>(dav_handle(&dav, &auth, req).await) }
+                            let authz = authz.clone();
+                            let meta = meta.clone();
+                            async move {
+                                Ok::<_, Infallible>(
+                                    dav_handle(&dav, &auth, &authz, &meta, req).await,
+                                )
+                            }
                         }),
                     )
                     .await;
@@ -222,6 +290,13 @@ async fn main() -> anyhow::Result<()> {
     let meta: Arc<dyn MetadataStore> = meta_store.clone();
     let (sync_auth, webdav_auth, sessions): (Auth, Auth, Option<Arc<SessionAuth>>) =
         build_auth(&config, meta_store.clone());
+    let authz = Authz::new(config.isolate_users, config.admin_users.clone());
+    if authz.isolate {
+        tracing::info!(
+            admin_users = ?authz.admin_users,
+            "per-user isolation enabled: each user limited to /<username>/**"
+        );
+    }
 
     let fs = FolioFs::new(blocks.clone(), meta.clone());
     let dav = DavHandler::builder()
@@ -245,6 +320,8 @@ async fn main() -> anyhow::Result<()> {
         dav_listener,
         tls.clone(),
         webdav_auth.clone(),
+        authz.clone(),
+        meta_store.clone(),
     ));
 
     // Admin API —— 仅允许回环地址。
@@ -276,7 +353,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let sync_listener = TcpListener::bind(sync_addr).await.context("bind sync")?;
     tokio::spawn(sync_http::serve(
-        SyncHttp::new(sync_service, sync_auth, sessions),
+        SyncHttp::new(sync_service, sync_auth, sessions, authz.clone()),
         sync_listener,
         tls.clone(),
     ));

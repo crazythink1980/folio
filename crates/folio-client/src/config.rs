@@ -29,6 +29,8 @@ pub struct Config {
     pub upload_concurrency: usize,
     /// https 时信任的 CA 证书（PEM 路径；自签时指向服务器证书）。
     pub ca_cert: Option<String>,
+    /// 远端根路径（如 `/alice`）。`None` 时：登录后采用服务器返回的 `root`（隔离模式为 `/用户名`），否则 `/`。
+    pub remote_root: Option<String>,
 }
 
 impl Default for Config {
@@ -44,6 +46,7 @@ impl Default for Config {
             download_limit_bps: 0,
             upload_concurrency: 4,
             ca_cert: None,
+            remote_root: None,
         }
     }
 }

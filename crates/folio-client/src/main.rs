@@ -143,8 +143,14 @@ fn read_secret(cfg_path: &std::path::Path) -> Option<String> {
 
 fn run_cycle(ctx: &Ctx) -> Result<()> {
     let host = hostname();
+    // 远端根：配置 `remote_root` 优先；否则用登录响应给的 root（隔离模式为 /<用户名>）；否则 /
+    let root = ctx
+        .cfg
+        .remote_root
+        .clone()
+        .unwrap_or_else(|| ctx.client.remote_root());
     // 1) pull：用 /list 发现远端新建 / 更新 / 删除（先 pull，避免本地旧副本把远端已删文件“复活”）
-    let summary = engine::pull_tree(&ctx.client, &ctx.state, &ctx.cfg.local_dir, "/", &ctx.cfg)?;
+    let summary = engine::pull_tree(&ctx.client, &ctx.state, &ctx.cfg.local_dir, &root, &ctx.cfg)?;
     if summary.downloaded > 0 {
         tracing::info!(downloaded = summary.downloaded, "pulled remote changes");
         notify(
@@ -168,7 +174,14 @@ fn run_cycle(ctx: &Ctx) -> Result<()> {
         );
     }
     // 2) push：本地新增/改动
-    let results = engine::push_dir(&ctx.client, &ctx.state, &ctx.cfg.local_dir, &host, &ctx.cfg)?;
+    let results = engine::push_dir(
+        &ctx.client,
+        &ctx.state,
+        &ctx.cfg.local_dir,
+        &host,
+        &ctx.cfg,
+        &root,
+    )?;
     for (remote, outcome) in results {
         match outcome {
             PushOutcome::Committed(v) => tracing::info!(%remote, version = v, "committed"),

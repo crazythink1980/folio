@@ -262,6 +262,17 @@ curl -sk -H "$ADM" 'https://127.0.0.1:8081/admin/audit?q=ad_sync'   # 看到 ad_
 ```
 > 已签发的会话 token 在 TTL（`session_ttl_secs`）内仍有效；要立即生效可重启 foliod（内存会话清空）或把 TTL 调小。测完记得把 alice 加回组。
 
+### 3.9b 每用户隔离（可选；服务端强制）
+在 `folio.toml` 顶层打开（需 `auth_mode="ldap"`，且已解决真实 ldap3 认证）：
+```toml
+isolate_users = true          # 每个 AD 用户只能访问 /<username>/**（WebDAV + 同步 API 均强制）
+admin_users   = ["admin"]     # 可选：管理员用户名，不受隔离限制
+```
+- 用户根目录 `/<username>` 在首次 WebDAV 请求或 `/auth/login` 时自动创建；
+- WebDAV：alice 访问 `/alice/` 200/207，访问 `/` 或 `/charlie/` → **403**；MOVE/COPY 的 `Destination` 也受限；
+- 同步 API：`POST /auth/login` 返回 `{"root":"/alice",...}`；`foliosyncd` 自动用该 root（无需额外配置），若需覆盖可在客户端配置 `remote_root = "/alice"`；
+- `bob` 等非 `folio-users` 成员仍 401；管理员 `admin_users` 可访问全树。
+
 ### 3.10 管理接口（`folio` CLI 已支持 https / --ca-cert / --insecure）
 ```bash
 # 推荐：信任 Folio 的 CA（自签场景用 /etc/folio/tls/ca.crt；企业 CA 已进系统信任时可省 --ca-cert）
@@ -393,6 +404,7 @@ ss -ltnp | grep -E ':(8081|9000)'        # 仅 127.0.0.1
 - [ ] foliosyncd：登录（会话 token）→ 新增/修改/删除/冲突/子目录 全部符合 §4.3
 - [ ] 服务重启后 foliosyncd 自动重登；退出重开不重传
 - [ ] 故障演练（kill -9 / 备份恢复 / 删 locks.sqlite / 远端删除→备份）通过
+- [ ] （如启用隔离）alice 只能访问 /alice/，跨用户路径 WebDAV/同步均 403；admin_users 可访问全树
 - [ ] 安全：日志无口令/token；admin 仅回环；`~/.foliosyncd` 700
 
 ---

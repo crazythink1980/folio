@@ -330,6 +330,33 @@ impl SyncService {
         self.blocks.get(&hash).map_err(|_| SyncError::NotFound)
     }
 
+    /// 确保目录存在（逐级创建缺失目录；已存在则跳过）。用于每用户隔离时自动创建用户根目录。
+    pub async fn ensure_dir(&self, path: &str) -> Result<(), SyncError> {
+        let segs = segments(path);
+        let mut parent: Option<FileId> = None;
+        for seg in &segs {
+            let children = self
+                .meta
+                .list_children(parent)
+                .await
+                .map_err(SyncError::from)?;
+            if let Some(f) = children.into_iter().find(|c| &c.name == seg) {
+                if !f.is_dir {
+                    return Err(SyncError::BadRequest(format!("not a directory: {seg}")));
+                }
+                parent = Some(f.id);
+            } else {
+                let d = self
+                    .meta
+                    .create_file(seg, parent, true)
+                    .await
+                    .map_err(SyncError::from)?;
+                parent = Some(d.id);
+            }
+        }
+        Ok(())
+    }
+
     /// 列举目录直接子项（`GET /list`）。`path` 为 `/` 表示根。
     ///
     /// 第一版仅返回**直接子项**（`depth` 暂只支持 1）；子目录递归待后续。
