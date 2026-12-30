@@ -19,6 +19,7 @@ use folio_protocol::{
 };
 
 /// 真实 LDAP/AD 后端。
+#[derive(Clone)]
 pub struct Ldap3Backend {
     url: String,
     base_dn: String,
@@ -80,8 +81,9 @@ impl Ldap3Backend {
     }
 }
 
-impl DirectoryBackend for Ldap3Backend {
-    fn bind(&self, username: &str, password: &str) -> Result<Principal, AuthError> {
+impl Ldap3Backend {
+    /// 同步 bind 实现（在独立 std 线程上跑，避免在 tokio 运行时内嵌套创建 runtime）。
+    fn bind_blocking(&self, username: &str, password: &str) -> Result<Principal, AuthError> {
         // 1) 服务账号搜索用户 DN + 组
         let mut c = self.conn().map_err(|_| AuthError::Invalid)?;
         self.service_bind(&mut c).map_err(|_| AuthError::Invalid)?;
@@ -124,7 +126,8 @@ impl DirectoryBackend for Ldap3Backend {
         })
     }
 
-    fn list_users(&self) -> Result<Vec<DirectoryUser>, DirectoryFailure> {
+    /// 同步 list_users 实现（在独立 std 线程上跑）。
+    fn list_users_blocking(&self) -> Result<Vec<DirectoryUser>, DirectoryFailure> {
         let mut c = self.conn()?;
         self.service_bind(&mut c)?;
         let group_attr = self.group_attr.as_str();
@@ -156,7 +159,49 @@ impl DirectoryBackend for Ldap3Backend {
     }
 }
 
+impl DirectoryBackend for Ldap3Backend {
+    fn bind(&self, username: &str, password: &str) -> Result<Principal, AuthError> {
+        // ldap3 的同步 LdapConn 内部会自建 tokio runtime + block_on；若在 tokio 运行时里直接调用会
+        // panic（Cannot start a runtime from within a runtime）。放到独立 std::thread 执行。
+        let me = self.clone();
+        let u = username.to_string();
+        let p = password.to_string();
+        std::thread::spawn(move || me.bind_blocking(&u, &p))
+            .join()
+            .unwrap_or(Err(AuthError::Invalid))
+    }
+
+    fn list_users(&self) -> Result<Vec<DirectoryUser>, DirectoryFailure> {
+        let me = self.clone();
+        std::thread::spawn(move || me.list_users_blocking())
+            .join()
+            .map_err(|_| DirectoryFailure("ldap worker thread panicked".to_string()))?
+    }
+}
+
 /// 供 `directory::build()` 使用的装配入口（feature=ldap 时优先真实后端）。
 pub fn backend_from_settings(s: &LdapSettings) -> Option<Arc<dyn DirectoryBackend>> {
     Ldap3Backend::from_settings(s).map(|b| Arc::new(b) as Arc<dyn DirectoryBackend>)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bind_from_tokio_runtime_does_not_panic() {
+        let b = Ldap3Backend {
+            url: "ldap://127.0.0.1:1".to_string(),
+            base_dn: "DC=example,DC=com".to_string(),
+            bind_dn: String::new(),
+            bind_pw: String::new(),
+            user_filter: "(sAMAccountName={user})".to_string(),
+            group_attr: "memberOf".to_string(),
+            starttls: false,
+            list_filter: "(objectClass=person)".to_string(),
+        };
+        // 连不上 → Err（而不是 panic）
+        assert!(b.bind("alice", "pw").is_err());
+        assert!(b.list_users().is_err());
+    }
 }
