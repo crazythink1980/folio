@@ -12,7 +12,24 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
 use crate::dto::{
     ChunkRefDto, CommitRequest, ListEntry, ListResponse, Manifest, MissingRequest, MissingResponse,
+    TreeCommitRequest, TreeCommitResponse, TreeOpDto, TreeOpResultDto,
 };
+
+/// 树级 commit 结果。
+pub enum TreeCommitOutcome {
+    /// 成功：新树版本 + 各操作结果。
+    Known {
+        /// 新树版本。
+        tree_version: i64,
+        /// 各操作结果。
+        results: Vec<TreeOpResultDto>,
+    },
+    /// 冲突（树版本或文件版本不匹配；整批未生效）。
+    Conflict {
+        /// 当前树版本。
+        current_tree_version: i64,
+    },
+}
 
 /// commit 结果。
 pub enum CommitOutcome {
@@ -387,6 +404,51 @@ impl SyncClient {
             bail!("put_block {}: {}", st, String::from_utf8_lossy(&b));
         }
         Ok(())
+    }
+
+    /// 当前树版本。
+    pub fn tree_version(&self) -> Result<i64> {
+        let (st, b) = self.request("GET", "/tree", None, None)?;
+        if st != 200 {
+            bail!("tree {}: {}", st, String::from_utf8_lossy(&b));
+        }
+        let v: serde_json::Value = serde_json::from_slice(&b)?;
+        Ok(v["tree_version"].as_i64().unwrap_or(0))
+    }
+
+    /// 树级原子提交（put/delete/rename 单事务）。冲突返回 `Conflict`（整批未生效）。
+    pub fn commit_tree(
+        &self,
+        parent_tree_version: i64,
+        ops: Vec<TreeOpDto>,
+    ) -> Result<TreeCommitOutcome> {
+        let req = TreeCommitRequest {
+            parent_tree_version,
+            ops,
+        };
+        let body = serde_json::to_vec(&req)?;
+        let (st, b) = self.request(
+            "POST",
+            "/commit/tree",
+            Some(&body),
+            Some("application/json"),
+        )?;
+        match st {
+            200 => {
+                let r: TreeCommitResponse = serde_json::from_slice(&b)?;
+                Ok(TreeCommitOutcome::Known {
+                    tree_version: r.tree_version,
+                    results: r.results,
+                })
+            }
+            409 => {
+                let v: serde_json::Value = serde_json::from_slice(&b).unwrap_or_default();
+                Ok(TreeCommitOutcome::Conflict {
+                    current_tree_version: v["current_tree_version"].as_i64().unwrap_or(0),
+                })
+            }
+            _ => bail!("commit_tree {}: {}", st, String::from_utf8_lossy(&b)),
+        }
     }
 
     /// 提交删除墓碑（parent 必须与远端当前 master 一致）。

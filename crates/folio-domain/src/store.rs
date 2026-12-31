@@ -14,6 +14,66 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// 回收站条目：`(file_id, path, deleted_at, version_id)`。
 pub type TrashEntry = (FileId, String, i64, i64);
 
+/// 树级提交中的单个操作（路径为绝对路径，如 `/sub/a.txt`）。
+#[derive(Clone, Debug)]
+pub enum TreeOp {
+    /// 写入/更新文件内容；`parent_version=Some(v)` 时校验该文件当前版本 == v，否则不校验。
+    Put {
+        /// 目标路径。
+        path: String,
+        /// 内容清单。
+        chunk_list: ChunkList,
+        /// 期望的该文件当前版本（None = 不校验）。
+        parent_version: Option<i64>,
+        /// 备注。
+        comment: Option<String>,
+    },
+    /// 删除文件（写墓碑版本，不物理删块）。
+    Delete {
+        /// 目标路径。
+        path: String,
+        /// 期望的当前版本。
+        parent_version: Option<i64>,
+    },
+    /// 重命名/移动（保留版本与块；目录 rename 为单行更新）。
+    Rename {
+        /// 源路径。
+        from: String,
+        /// 目标路径。
+        to: String,
+        /// 期望的源文件当前版本。
+        parent_version: Option<i64>,
+    },
+}
+
+/// 树级提交单个操作的结果。
+#[derive(Clone, Debug)]
+pub struct TreeOpResult {
+    /// 操作涉及的路径（put/delete 为目标路径，rename 为目标路径）。
+    pub path: String,
+    /// 操作后的版本号（rename 为源文件的当前版本）。
+    pub version_id: i64,
+}
+
+/// 树级提交结果：`(新树版本, 各操作结果)`。
+pub type TreeCommitOutcome = (i64, Vec<TreeOpResult>);
+
+/// 树级提交错误。
+#[derive(Debug)]
+pub enum TreeCommitError {
+    /// 树版本或某文件版本不匹配（整批未生效）。
+    Conflict {
+        /// 当前树版本。
+        current_tree_version: i64,
+        /// 冲突涉及的路径（树版本冲突时为 None）。
+        path: Option<String>,
+        /// 冲突文件的当前版本。
+        current_version: Option<i64>,
+    },
+    /// 底层存储错误（整批未生效）。
+    Other(FolioError),
+}
+
 /// 乐观并发提交错误。
 #[derive(Debug)]
 pub enum CommitError {
@@ -183,4 +243,15 @@ pub trait MetadataStore: Send + Sync {
 
     /// 列出回收站（墓碑）条目 `(file_id, path, deleted_at, version_id)`。
     fn list_trash(&self) -> BoxFuture<'_, Result<Vec<TrashEntry>, FolioError>>;
+
+    /// 当前树版本号（每次元数据变更 +1；用于树级 commit 的 `parent_tree_version`）。
+    fn tree_version(&self) -> BoxFuture<'_, Result<i64, FolioError>>;
+
+    /// 乐观并发的**树级原子提交**：一个事务内校验 `parent_tree_version` 并应用全部
+    /// `ops`（put / delete / rename）；任一失败整批回滚（要么全成功要么全不生效）。
+    fn commit_tree_cas(
+        &self,
+        parent_tree_version: i64,
+        ops: Vec<TreeOp>,
+    ) -> BoxFuture<'_, Result<TreeCommitOutcome, TreeCommitError>>;
 }

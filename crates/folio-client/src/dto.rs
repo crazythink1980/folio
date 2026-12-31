@@ -74,3 +74,67 @@ pub struct ListResponse {
     /// 子项。
     pub entries: Vec<ListEntry>,
 }
+
+/// 树级提交操作（与服务器 `TreeOpDto` 的 JSON 契约一致）。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum TreeOpDto {
+    /// 写入/更新文件。
+    Put {
+        /// 路径。
+        path: String,
+        /// 块清单。
+        chunk_list: Vec<ChunkRefDto>,
+        /// 期望当前版本。
+        #[serde(default)]
+        parent_version: Option<i64>,
+        /// 备注。
+        #[serde(default)]
+        comment: Option<String>,
+    },
+    /// 删除（墓碑）。
+    Delete {
+        /// 路径。
+        path: String,
+        /// 期望当前版本。
+        #[serde(default)]
+        parent_version: Option<i64>,
+    },
+    /// 重命名/移动。
+    Rename {
+        /// 源路径。
+        from: String,
+        /// 目标路径。
+        to: String,
+        /// 期望源当前版本。
+        #[serde(default)]
+        parent_version: Option<i64>,
+    },
+}
+
+/// 树级 commit 请求。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct TreeCommitRequest {
+    /// 期望树版本。
+    pub parent_tree_version: i64,
+    /// 操作列表。
+    pub ops: Vec<TreeOpDto>,
+}
+
+/// 树级 commit 单项结果。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct TreeOpResultDto {
+    /// 路径。
+    pub path: String,
+    /// 版本号。
+    pub version_id: i64,
+}
+
+/// 树级 commit 响应。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct TreeCommitResponse {
+    /// 新树版本。
+    pub tree_version: i64,
+    /// 各操作结果。
+    pub results: Vec<TreeOpResultDto>,
+}

@@ -15,7 +15,8 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePo
 
 use folio_domain::{
     BlockHash, BoxFuture, ChunkList, ChunkRef, CommitError, File, FileId, FolioError,
-    MetadataStore, TrashEntry, Version, VersionId,
+    MetadataStore, TrashEntry, TreeCommitError, TreeCommitOutcome, TreeOp, TreeOpResult, Version,
+    VersionId,
 };
 
 /// 全部迁移（按顺序应用）。新增迁移时在 `migrations/` 落文件并在此追加。
@@ -34,6 +35,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0005_tombstones.sql",
         include_str!("../migrations/0005_tombstones.sql"),
     ),
+    ("0006_tree.sql", include_str!("../migrations/0006_tree.sql")),
 ];
 
 /// 并发上传预约的存活时间（秒）。
@@ -237,6 +239,7 @@ impl MetadataStore for SqliteMetadataStore {
             .execute(&self.pool)
             .await
             .map_err(db_err)?;
+            let _ = bump_tree_pool(&self.pool).await;
             Ok(File {
                 id: FileId(result.last_insert_rowid()),
                 name: name.to_string(),
@@ -283,6 +286,7 @@ impl MetadataStore for SqliteMetadataStore {
                 .await
                 .map_err(db_err)?;
             }
+            bump_tree_conn(&mut tx).await.map_err(db_err)?;
             tx.commit().await.map_err(db_err)?;
 
             Ok(Version {
@@ -349,6 +353,7 @@ impl MetadataStore for SqliteMetadataStore {
                 .map_err(db_err)?;
             }
 
+            bump_tree_conn(&mut tx).await.map_err(db_err)?;
             tx.commit().await.map_err(db_err)?;
 
             let file = File {
@@ -519,6 +524,7 @@ impl MetadataStore for SqliteMetadataStore {
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
+            bump_tree_conn(&mut tx).await.map_err(db_err)?;
             tx.commit().await.map_err(db_err)?;
             Ok(())
         })
@@ -566,6 +572,7 @@ impl MetadataStore for SqliteMetadataStore {
                 .execute(&self.pool)
                 .await
                 .map_err(db_err)?;
+            let _ = bump_tree_pool(&self.pool).await;
             Ok(())
         })
     }
@@ -591,6 +598,7 @@ impl MetadataStore for SqliteMetadataStore {
             .fetch_optional(&self.pool)
             .await
             .map_err(db_err)?;
+            let _ = bump_tree_pool(&self.pool).await;
             match row {
                 Some(row) => row_to_file(&row),
                 None => Err(FolioError::metadata("file not found after rename")),
@@ -731,6 +739,67 @@ impl MetadataStore for SqliteMetadataStore {
             Ok(out)
         })
     }
+
+    fn tree_version(&self) -> BoxFuture<'_, Result<i64, FolioError>> {
+        Box::pin(async move {
+            let v: Option<i64> = sqlx::query_scalar("SELECT version FROM tree_state WHERE id = 1")
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_err)?;
+            Ok(v.unwrap_or(0))
+        })
+    }
+
+    fn commit_tree_cas(
+        &self,
+        parent_tree_version: i64,
+        ops: Vec<TreeOp>,
+    ) -> BoxFuture<'_, Result<TreeCommitOutcome, TreeCommitError>> {
+        Box::pin(async move {
+            let mut conn = self
+                .pool
+                .acquire()
+                .await
+                .map_err(|e| TreeCommitError::Other(db_err(e)))?;
+            sqlx::query("BEGIN IMMEDIATE")
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| TreeCommitError::Other(db_err(e)))?;
+            let outcome = tree_commit_inner(&mut conn, parent_tree_version, &ops).await;
+            match outcome {
+                Ok(v) => {
+                    sqlx::query("COMMIT")
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(|e| TreeCommitError::Other(db_err(e)))?;
+                    Ok(v)
+                }
+                Err(e) => {
+                    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                    Err(e)
+                }
+            }
+        })
+    }
+}
+
+/// 全局树版本 +1（在给定连接/事务内）。
+async fn bump_tree_conn(conn: &mut sqlx::SqliteConnection) -> Result<i64, sqlx::Error> {
+    sqlx::query("INSERT OR IGNORE INTO tree_state(id, version) VALUES (1, 0)")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("UPDATE tree_state SET version = version + 1 WHERE id = 1")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query_scalar("SELECT version FROM tree_state WHERE id = 1")
+        .fetch_one(&mut *conn)
+        .await
+}
+
+/// 全局树版本 +1（连接池，用于无显式事务的写方法）。
+async fn bump_tree_pool(pool: &SqlitePool) -> Result<i64, FolioError> {
+    let mut conn = pool.acquire().await.map_err(db_err)?;
+    bump_tree_conn(&mut conn).await.map_err(db_err)
 }
 
 async fn delete_tombstone_inner(
@@ -769,6 +838,9 @@ async fn delete_tombstone_inner(
         .bind(created_at)
         .bind(vid)
         .execute(&mut *conn)
+        .await
+        .map_err(|e| CommitError::Other(db_err(e)))?;
+    bump_tree_conn(conn)
         .await
         .map_err(|e| CommitError::Other(db_err(e)))?;
     Ok(Version {
@@ -990,6 +1062,9 @@ async fn commit_cas_inner(
         .await
         .map_err(|e| CommitError::Other(db_err(e)))?;
     }
+    bump_tree_conn(conn)
+        .await
+        .map_err(|e| CommitError::Other(db_err(e)))?;
     Ok(Version {
         id: VersionId(version_rowid),
         file_id,
@@ -1012,6 +1087,382 @@ fn now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// 路径分段（忽略空段）。
+fn path_segs(path: &str) -> Vec<String> {
+    path.split('/')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// 在连接上按路径解析节点：返回 `(file_id, is_dir)`。
+async fn resolve_path_conn(
+    conn: &mut sqlx::SqliteConnection,
+    segs: &[String],
+) -> Result<Option<(i64, bool)>, sqlx::Error> {
+    let mut parent: Option<i64> = None;
+    let mut cur: Option<(i64, bool)> = None;
+    for seg in segs {
+        let row = match parent {
+            None => {
+                sqlx::query("SELECT id, is_dir FROM files WHERE parent_id IS NULL AND name = ?")
+                    .bind(seg)
+                    .fetch_optional(&mut *conn)
+                    .await?
+            }
+            Some(pid) => {
+                sqlx::query("SELECT id, is_dir FROM files WHERE parent_id = ? AND name = ?")
+                    .bind(pid)
+                    .bind(seg)
+                    .fetch_optional(&mut *conn)
+                    .await?
+            }
+        };
+        match row {
+            None => return Ok(None),
+            Some(r) => {
+                let id: i64 = sqlx::Row::try_get(&r, "id")?;
+                let is_dir: i64 = sqlx::Row::try_get(&r, "is_dir")?;
+                let is_dir = is_dir != 0;
+                parent = Some(id);
+                cur = Some((id, is_dir));
+            }
+        }
+    }
+    Ok(cur)
+}
+
+/// 解析并**自动创建**缺失的父目录链；返回父目录 id（None=根）。
+async fn resolve_or_create_parent_conn(
+    conn: &mut sqlx::SqliteConnection,
+    segs: &[String],
+) -> Result<Option<i64>, sqlx::Error> {
+    let mut parent: Option<i64> = None;
+    for seg in segs {
+        let existing = match parent {
+            None => {
+                sqlx::query("SELECT id, is_dir FROM files WHERE parent_id IS NULL AND name = ?")
+                    .bind(seg)
+                    .fetch_optional(&mut *conn)
+                    .await?
+            }
+            Some(pid) => {
+                sqlx::query("SELECT id, is_dir FROM files WHERE parent_id = ? AND name = ?")
+                    .bind(pid)
+                    .bind(seg)
+                    .fetch_optional(&mut *conn)
+                    .await?
+            }
+        };
+        match existing {
+            Some(r) => {
+                let id: i64 = sqlx::Row::try_get(&r, "id")?;
+                let is_dir: i64 = sqlx::Row::try_get(&r, "is_dir")?;
+                if is_dir == 0 {
+                    return Err(sqlx::Error::Protocol(format!("not a directory: {seg}")));
+                }
+                parent = Some(id);
+            }
+            None => {
+                let r = sqlx::query(
+                    "INSERT INTO files(name, parent_id, is_dir, created_at) VALUES (?, ?, 1, ?)",
+                )
+                .bind(seg)
+                .bind(parent)
+                .bind(now())
+                .execute(&mut *conn)
+                .await?;
+                parent = Some(r.last_insert_rowid());
+            }
+        }
+    }
+    Ok(parent)
+}
+
+async fn current_version_conn(
+    conn: &mut sqlx::SqliteConnection,
+    file_id: i64,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM versions WHERE file_id = ?")
+        .bind(file_id)
+        .fetch_one(&mut *conn)
+        .await
+}
+
+/// 读取当前树版本（不修改；缺行则初始化）。
+async fn read_tree_version_conn(conn: &mut sqlx::SqliteConnection) -> Result<i64, sqlx::Error> {
+    sqlx::query("INSERT OR IGNORE INTO tree_state(id, version) VALUES (1, 0)")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query_scalar("SELECT version FROM tree_state WHERE id = 1")
+        .fetch_one(&mut *conn)
+        .await
+}
+
+/// 在给定连接/事务内插入一个新版本及块引用（不校验 parent_version）。
+async fn insert_version_conn(
+    conn: &mut sqlx::SqliteConnection,
+    file_id: FileId,
+    chunk_list: &ChunkList,
+    comment: Option<&str>,
+) -> Result<i64, FolioError> {
+    let size = chunk_list.total_size();
+    let created_at = now();
+    let res =
+        sqlx::query("INSERT INTO versions(file_id, size, created_at, comment) VALUES (?, ?, ?, ?)")
+            .bind(file_id.0)
+            .bind(size as i64)
+            .bind(created_at)
+            .bind(comment)
+            .execute(&mut *conn)
+            .await
+            .map_err(db_err)?;
+    let version_rowid = res.last_insert_rowid();
+    for (seq, chunk) in chunk_list.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO chunks(version_id, seq, hash, offset, length) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(version_rowid)
+        .bind(seq as i64)
+        .bind(&chunk.hash.as_bytes()[..])
+        .bind(chunk.offset as i64)
+        .bind(chunk.length as i64)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
+    }
+    Ok(version_rowid)
+}
+
+/// 树级提交核心（在已开启的 BEGIN IMMEDIATE 事务内执行）。
+async fn tree_commit_inner(
+    conn: &mut sqlx::SqliteConnection,
+    parent_tree_version: i64,
+    ops: &[TreeOp],
+) -> Result<TreeCommitOutcome, TreeCommitError> {
+    let current_tree: i64 = read_tree_version_conn(conn)
+        .await
+        .map_err(|e| TreeCommitError::Other(db_err(e)))?;
+    if current_tree != parent_tree_version {
+        return Err(TreeCommitError::Conflict {
+            current_tree_version: current_tree,
+            path: None,
+            current_version: None,
+        });
+    }
+    let mut results: Vec<TreeOpResult> = Vec::with_capacity(ops.len());
+    for op in ops {
+        match op {
+            TreeOp::Put {
+                path,
+                chunk_list,
+                parent_version,
+                comment,
+            } => {
+                let segs = path_segs(path);
+                if segs.is_empty() {
+                    return Err(TreeCommitError::Other(FolioError::metadata(
+                        "empty path in tree put",
+                    )));
+                }
+                let file_id = match resolve_path_conn(conn, &segs)
+                    .await
+                    .map_err(|e| TreeCommitError::Other(db_err(e)))?
+                {
+                    Some((id, false)) => {
+                        let cur = current_version_conn(conn, id)
+                            .await
+                            .map_err(|e| TreeCommitError::Other(db_err(e)))?;
+                        if let Some(pv) = parent_version {
+                            if *pv != cur {
+                                return Err(TreeCommitError::Conflict {
+                                    current_tree_version: current_tree,
+                                    path: Some(path.clone()),
+                                    current_version: Some(cur),
+                                });
+                            }
+                        }
+                        id
+                    }
+                    Some((_, true)) => {
+                        return Err(TreeCommitError::Other(FolioError::metadata(format!(
+                            "is a directory: {path}"
+                        ))));
+                    }
+                    None => {
+                        if let Some(pv) = parent_version {
+                            if *pv != 0 {
+                                return Err(TreeCommitError::Conflict {
+                                    current_tree_version: current_tree,
+                                    path: Some(path.clone()),
+                                    current_version: Some(0),
+                                });
+                            }
+                        }
+                        let parent = resolve_or_create_parent_conn(conn, &segs[..segs.len() - 1])
+                            .await
+                            .map_err(|e| TreeCommitError::Other(db_err(e)))?;
+                        let name = segs.last().expect("non-empty");
+                        let r = sqlx::query(
+                            "INSERT INTO files(name, parent_id, is_dir, created_at) VALUES (?, ?, 0, ?)",
+                        )
+                        .bind(name)
+                        .bind(parent)
+                        .bind(now())
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(|e| TreeCommitError::Other(db_err(e)))?;
+                        r.last_insert_rowid()
+                    }
+                };
+                let vid =
+                    insert_version_conn(conn, FileId(file_id), chunk_list, comment.as_deref())
+                        .await
+                        .map_err(TreeCommitError::Other)?;
+                // 覆盖/恢复后清除该文件的回收站记录
+                sqlx::query("DELETE FROM trash WHERE file_id = ?")
+                    .bind(file_id)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(|e| TreeCommitError::Other(db_err(e)))?;
+                results.push(TreeOpResult {
+                    path: path.clone(),
+                    version_id: vid,
+                });
+            }
+            TreeOp::Delete {
+                path,
+                parent_version,
+            } => {
+                let segs = path_segs(path);
+                let Some((file_id, false)) = resolve_path_conn(conn, &segs)
+                    .await
+                    .map_err(|e| TreeCommitError::Other(db_err(e)))?
+                else {
+                    return Err(TreeCommitError::Other(FolioError::metadata(format!(
+                        "file not found: {path}"
+                    ))));
+                };
+                let cur = current_version_conn(conn, file_id)
+                    .await
+                    .map_err(|e| TreeCommitError::Other(db_err(e)))?;
+                if let Some(pv) = parent_version {
+                    if *pv != cur {
+                        return Err(TreeCommitError::Conflict {
+                            current_tree_version: current_tree,
+                            path: Some(path.clone()),
+                            current_version: Some(cur),
+                        });
+                    }
+                }
+                let created_at = now();
+                let r = sqlx::query(
+                    "INSERT INTO versions(file_id, size, created_at, comment, deleted) \
+                     VALUES (?, 0, ?, NULL, 1)",
+                )
+                .bind(file_id)
+                .bind(created_at)
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| TreeCommitError::Other(db_err(e)))?;
+                let vid = r.last_insert_rowid();
+                let full = path_for_file(conn, FileId(file_id))
+                    .await
+                    .unwrap_or_else(|_| path.clone());
+                sqlx::query(
+                    "INSERT INTO trash(file_id, path, deleted_at, version_id) VALUES (?, ?, ?, ?) \
+                     ON CONFLICT(file_id) DO UPDATE SET path = excluded.path, \
+                        deleted_at = excluded.deleted_at, version_id = excluded.version_id",
+                )
+                .bind(file_id)
+                .bind(&full)
+                .bind(created_at)
+                .bind(vid)
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| TreeCommitError::Other(db_err(e)))?;
+                results.push(TreeOpResult {
+                    path: path.clone(),
+                    version_id: vid,
+                });
+            }
+            TreeOp::Rename {
+                from,
+                to,
+                parent_version,
+            } => {
+                let fsegs = path_segs(from);
+                let tsegs = path_segs(to);
+                if fsegs.is_empty() || tsegs.is_empty() {
+                    return Err(TreeCommitError::Other(FolioError::metadata(
+                        "empty path in tree rename",
+                    )));
+                }
+                let Some((file_id, is_dir)) = resolve_path_conn(conn, &fsegs)
+                    .await
+                    .map_err(|e| TreeCommitError::Other(db_err(e)))?
+                else {
+                    return Err(TreeCommitError::Other(FolioError::metadata(format!(
+                        "file not found: {from}"
+                    ))));
+                };
+                let cur = current_version_conn(conn, file_id)
+                    .await
+                    .map_err(|e| TreeCommitError::Other(db_err(e)))?;
+                if let Some(pv) = parent_version {
+                    if *pv != cur {
+                        return Err(TreeCommitError::Conflict {
+                            current_tree_version: current_tree,
+                            path: Some(from.clone()),
+                            current_version: Some(cur),
+                        });
+                    }
+                }
+                if resolve_path_conn(conn, &tsegs)
+                    .await
+                    .map_err(|e| TreeCommitError::Other(db_err(e)))?
+                    .is_some()
+                {
+                    return Err(TreeCommitError::Conflict {
+                        current_tree_version: current_tree,
+                        path: Some(to.clone()),
+                        current_version: None,
+                    });
+                }
+                if is_dir && (to == from || to.starts_with(&format!("{from}/"))) {
+                    return Err(TreeCommitError::Other(FolioError::metadata(
+                        "cannot move directory into itself",
+                    )));
+                }
+                let new_parent = resolve_or_create_parent_conn(conn, &tsegs[..tsegs.len() - 1])
+                    .await
+                    .map_err(|e| TreeCommitError::Other(db_err(e)))?;
+                let new_name = tsegs.last().expect("non-empty");
+                sqlx::query("UPDATE files SET parent_id = ?, name = ? WHERE id = ?")
+                    .bind(new_parent)
+                    .bind(new_name)
+                    .bind(file_id)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(|e| TreeCommitError::Other(db_err(e)))?;
+                let _ = sqlx::query("UPDATE trash SET path = ? WHERE file_id = ?")
+                    .bind(to)
+                    .bind(file_id)
+                    .execute(&mut *conn)
+                    .await;
+                results.push(TreeOpResult {
+                    path: to.clone(),
+                    version_id: cur,
+                });
+            }
+        }
+    }
+    let new_tree = bump_tree_conn(conn)
+        .await
+        .map_err(|e| TreeCommitError::Other(db_err(e)))?;
+    Ok((new_tree, results))
 }
 
 #[cfg(test)]
@@ -1059,6 +1510,80 @@ mod tests {
         cl.push(ChunkRef::new(hash(1), 0, 100));
         cl.push(ChunkRef::new(hash(2), 100, 200));
         cl
+    }
+
+    #[tokio::test]
+    async fn tree_commit_is_atomic_and_rename_preserves_version() {
+        let store = SqliteMetadataStore::open_in_memory().await.unwrap();
+        let f = store.create_file("a.txt", None, false).await.unwrap();
+        let mut cl = ChunkList::new();
+        cl.push(ChunkRef::new(hash(1), 0, 10));
+        let v1 = store.create_version(f.id, cl, None).await.unwrap();
+        let tv = store.tree_version().await.unwrap();
+
+        // rename + put 一次提交
+        let ops = vec![
+            TreeOp::Rename {
+                from: "/a.txt".into(),
+                to: "/a2.txt".into(),
+                parent_version: Some(v1.id.0),
+            },
+            TreeOp::Put {
+                path: "/b.txt".into(),
+                chunk_list: ChunkList::new(),
+                parent_version: None,
+                comment: None,
+            },
+        ];
+        let (ntv, res) = store.commit_tree_cas(tv, ops).await.unwrap();
+        assert!(ntv > tv);
+        assert_eq!(res.len(), 2);
+        let root = store.list_children(None).await.unwrap();
+        assert!(root.iter().any(|x| x.name == "a2.txt"));
+        assert!(root.iter().any(|x| x.name == "b.txt"));
+        // rename 保留版本与块引用
+        let a2 = root.iter().find(|x| x.name == "a2.txt").unwrap();
+        let m = store.get_manifest(a2.id).await.unwrap().unwrap();
+        assert_eq!(m.id, v1.id);
+        assert_eq!(
+            m.chunk_list,
+            ChunkList::from_vec(vec![ChunkRef::new(hash(1), 0, 10)])
+        );
+
+        // 原子性：第二个 op 冲突 → 第一个 op 也不生效
+        let tv2 = store.tree_version().await.unwrap();
+        let ops2 = vec![
+            TreeOp::Put {
+                path: "/c.txt".into(),
+                chunk_list: ChunkList::new(),
+                parent_version: None,
+                comment: None,
+            },
+            TreeOp::Delete {
+                path: "/b.txt".into(),
+                parent_version: Some(999_999),
+            },
+        ];
+        assert!(matches!(
+            store.commit_tree_cas(tv2, ops2).await,
+            Err(TreeCommitError::Conflict { .. })
+        ));
+        let root = store.list_children(None).await.unwrap();
+        assert!(!root.iter().any(|x| x.name == "c.txt"));
+
+        // 树版本过期 → 冲突
+        let ops3 = vec![TreeOp::Put {
+            path: "/d.txt".into(),
+            chunk_list: ChunkList::new(),
+            parent_version: None,
+            comment: None,
+        }];
+        assert!(matches!(
+            store.commit_tree_cas(0, ops3).await,
+            Err(TreeCommitError::Conflict { .. })
+        ));
+        let root = store.list_children(None).await.unwrap();
+        assert!(!root.iter().any(|x| x.name == "d.txt"));
     }
 
     #[tokio::test]

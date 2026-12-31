@@ -11,7 +11,10 @@ pub mod store;
 pub use config::{AuthMode, Config, LdapSettings};
 pub use error::FolioError;
 pub use model::{BlockHash, ChunkList, ChunkRef, File, FileId, Version, VersionId};
-pub use store::{BlockStore, BoxFuture, CommitError, MetadataStore, TrashEntry};
+pub use store::{
+    BlockStore, BoxFuture, CommitError, MetadataStore, TrashEntry, TreeCommitError,
+    TreeCommitOutcome, TreeOp, TreeOpResult,
+};
 
 #[cfg(test)]
 mod test_support;

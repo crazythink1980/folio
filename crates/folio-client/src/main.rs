@@ -14,7 +14,9 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use notify::{RecursiveMode, Watcher};
 
+use folio_client::dto::TreeOpDto;
 use folio_client::engine::{self, PushOutcome};
+use folio_client::http::{CommitOutcome, TreeCommitOutcome};
 use folio_client::{Config, StateStore, SyncClient};
 
 #[cfg(feature = "desktop")]
@@ -154,6 +156,20 @@ fn remote_to_local(root_dir: &Path, remote_root: &str, remote: &str) -> PathBuf 
     root_dir.join(rel)
 }
 
+fn local_to_remote(remote_root: &str, local_dir: &Path, file: &Path) -> String {
+    let rel = file
+        .strip_prefix(local_dir)
+        .unwrap_or(file)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let r = remote_root.trim_end_matches('/');
+    if r.is_empty() {
+        format!("/{rel}")
+    } else {
+        format!("{r}/{rel}")
+    }
+}
+
 fn run_cycle(ctx: &Ctx) -> Result<()> {
     let host = hostname();
     let root = ctx
@@ -195,15 +211,92 @@ fn run_cycle(ctx: &Ctx) -> Result<()> {
             &ctx.cfg.local_dir,
         );
     }
-    // 1.5) push 本地删除墓碑（乐观并发；冲突时保留墓碑下轮重试，不静默覆盖）
-    for (remote, parent) in ctx.state.pending_deletes()? {
-        match ctx.client.delete(&remote, parent)? {
-            folio_client::http::CommitOutcome::Known(_) => {
-                ctx.state.clear_local_delete(&remote)?;
-                tracing::info!(%remote, "deleted remotely");
+    // 1.5) push 本地删除 + 重命名：先做重命名配对（内容哈希相同），再以树级原子提交
+    //      批量下发 rename/delete（冲突时回退为逐文件删除）。
+    let pending = ctx.state.pending_deletes()?;
+    if !pending.is_empty() {
+        // 候选新文件：本地存在、sync_state 无记录、非待删
+        let mut new_files: Vec<(String, String)> = Vec::new();
+        for file in engine::scan_local(&ctx.cfg.local_dir, &ctx.cfg.exclude)? {
+            let remote = local_to_remote(&root, &ctx.cfg.local_dir, &file);
+            if ctx.state.get(&remote)?.is_none() && !ctx.state.has_local_delete(&remote)? {
+                if let Ok(h) = folio_client::chunk::file_blake3(&file) {
+                    new_files.push((remote, h));
+                }
             }
-            folio_client::http::CommitOutcome::Conflict(_) => {
-                tracing::warn!(%remote, "delete conflict; retrying next cycle");
+        }
+        let mut renames: Vec<(String, String, i64, String)> = Vec::new();
+        let mut deletes: Vec<(String, i64)> = Vec::new();
+        let mut used = vec![false; new_files.len()];
+        for (remote, parent) in &pending {
+            let mut paired = false;
+            if let Some(st) = ctx.state.get(remote)? {
+                for (i, (nremote, nhash)) in new_files.iter().enumerate() {
+                    if !used[i] && *nhash == st.content_hash {
+                        used[i] = true;
+                        renames.push((
+                            remote.clone(),
+                            nremote.clone(),
+                            *parent,
+                            st.content_hash.clone(),
+                        ));
+                        paired = true;
+                        break;
+                    }
+                }
+            }
+            if !paired {
+                deletes.push((remote.clone(), *parent));
+            }
+        }
+        let mut ops: Vec<TreeOpDto> = Vec::new();
+        for (from, to, version, _) in &renames {
+            ops.push(TreeOpDto::Rename {
+                from: from.clone(),
+                to: to.clone(),
+                parent_version: Some(*version),
+            });
+        }
+        for (remote, parent) in &deletes {
+            ops.push(TreeOpDto::Delete {
+                path: remote.clone(),
+                parent_version: Some(*parent),
+            });
+        }
+        if !ops.is_empty() {
+            let tv = ctx.client.tree_version()?;
+            match ctx.client.commit_tree(tv, ops)? {
+                TreeCommitOutcome::Known { .. } => {
+                    for (from, to, version, hash) in renames {
+                        ctx.state.remove(&from)?;
+                        ctx.state.clear_local_delete(&from)?;
+                        ctx.state.set(&to, version, &hash)?;
+                        tracing::info!(%from, %to, "renamed remotely");
+                    }
+                    for (remote, _) in deletes {
+                        ctx.state.clear_local_delete(&remote)?;
+                        tracing::info!(%remote, "deleted remotely");
+                    }
+                }
+                TreeCommitOutcome::Conflict {
+                    current_tree_version,
+                } => {
+                    tracing::warn!(
+                        current_tree_version,
+                        "tree commit conflict; falling back to per-file deletes"
+                    );
+                    for (remote, parent) in ctx.state.pending_deletes()? {
+                        match ctx.client.delete(&remote, parent)? {
+                            CommitOutcome::Known(_) => {
+                                ctx.state.clear_local_delete(&remote)?;
+                                tracing::info!(%remote, "deleted remotely");
+                            }
+                            CommitOutcome::Conflict(_) => {
+                                tracing::warn!(%remote, "delete conflict; retrying next cycle");
+                            }
+                        }
+                    }
+                }
             }
         }
     }

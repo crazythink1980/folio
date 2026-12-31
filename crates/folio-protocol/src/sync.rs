@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use folio_domain::{
     BlockHash, BlockStore, ChunkList, ChunkRef, CommitError, File, FileId, FolioError,
-    MetadataStore,
+    MetadataStore, TreeCommitError, TreeOp,
 };
 
 /// 同步错误。
@@ -19,6 +19,12 @@ pub enum SyncError {
     NotFound,
     /// `parent_version` 与当前 master 冲突；携带当前 master 版本号。
     Conflict { current_version: i64 },
+    /// 树级提交冲突（树版本或某文件版本不匹配；整批未生效）。
+    TreeConflict {
+        current_tree_version: i64,
+        path: Option<String>,
+        current_version: Option<i64>,
+    },
     /// 请求不合法（如哈希格式错、哈希校验失败）。
     BadRequest(String),
     /// 本地 IO 错误。
@@ -86,6 +92,61 @@ pub struct MissingResponse {
     pub missing: Vec<String>,
 }
 
+/// 树级提交操作（线上 DTO）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum TreeOpDto {
+    /// 写入/更新文件。
+    Put {
+        /// 路径。
+        path: String,
+        /// 块清单。
+        chunk_list: Vec<ChunkRefDto>,
+        /// 期望当前版本（可选）。
+        #[serde(default)]
+        parent_version: Option<i64>,
+        /// 备注。
+        #[serde(default)]
+        comment: Option<String>,
+    },
+    /// 删除文件（墓碑）。
+    Delete {
+        /// 路径。
+        path: String,
+        /// 期望当前版本（可选）。
+        #[serde(default)]
+        parent_version: Option<i64>,
+    },
+    /// 重命名/移动。
+    Rename {
+        /// 源路径。
+        from: String,
+        /// 目标路径。
+        to: String,
+        /// 期望源文件当前版本（可选）。
+        #[serde(default)]
+        parent_version: Option<i64>,
+    },
+}
+
+/// 树级 commit 请求。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TreeCommitRequest {
+    /// 期望的当前树版本。
+    pub parent_tree_version: i64,
+    /// 操作列表（单事务原子应用）。
+    pub ops: Vec<TreeOpDto>,
+}
+
+/// 树级 commit 单项结果。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TreeOpResultDto {
+    /// 路径。
+    pub path: String,
+    /// 版本号。
+    pub version_id: i64,
+}
+
 /// 目录列举项（`GET /list`）。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ListEntry {
@@ -139,6 +200,12 @@ fn dto_to_chunklist(dtos: &[ChunkRefDto]) -> Result<ChunkList, SyncError> {
         cl.push(ChunkRef::new(parse_hex_32(&d.hash)?, d.offset, d.length));
     }
     Ok(cl)
+}
+
+/// 规范化路径为 `/a/b` 形式（去重斜杠、保证以 `/` 开头）。
+fn normalize_path(path: &str) -> String {
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    format!("/{}", segs.join("/"))
 }
 
 fn segments(path: &str) -> Vec<String> {
@@ -320,6 +387,78 @@ impl SyncService {
                     Err(e) => Err(SyncError::Backend(e)),
                 }
             }
+        }
+    }
+
+    /// 当前树版本号。
+    pub async fn tree_version(&self) -> Result<i64, SyncError> {
+        self.meta.tree_version().await.map_err(SyncError::from)
+    }
+
+    /// 树级原子提交：单事务应用全部 ops（put/delete/rename），或整批失败。
+    pub async fn commit_tree(
+        &self,
+        req: &TreeCommitRequest,
+    ) -> Result<(i64, Vec<TreeOpResultDto>), SyncError> {
+        // 块先持久（组 fsync）再提交元数据，保证不丢已提交数据、不引用缺失块。
+        self.blocks.sync().map_err(SyncError::from)?;
+        let mut ops = Vec::with_capacity(req.ops.len());
+        for o in &req.ops {
+            match o {
+                TreeOpDto::Put {
+                    path,
+                    chunk_list,
+                    parent_version,
+                    comment,
+                } => ops.push(TreeOp::Put {
+                    path: normalize_path(path),
+                    chunk_list: dto_to_chunklist(chunk_list)?,
+                    parent_version: *parent_version,
+                    comment: comment.clone(),
+                }),
+                TreeOpDto::Delete {
+                    path,
+                    parent_version,
+                } => ops.push(TreeOp::Delete {
+                    path: normalize_path(path),
+                    parent_version: *parent_version,
+                }),
+                TreeOpDto::Rename {
+                    from,
+                    to,
+                    parent_version,
+                } => ops.push(TreeOp::Rename {
+                    from: normalize_path(from),
+                    to: normalize_path(to),
+                    parent_version: *parent_version,
+                }),
+            }
+        }
+        match self
+            .meta
+            .commit_tree_cas(req.parent_tree_version, ops)
+            .await
+        {
+            Ok((tv, results)) => Ok((
+                tv,
+                results
+                    .into_iter()
+                    .map(|r| TreeOpResultDto {
+                        path: r.path,
+                        version_id: r.version_id,
+                    })
+                    .collect(),
+            )),
+            Err(TreeCommitError::Conflict {
+                current_tree_version,
+                path,
+                current_version,
+            }) => Err(SyncError::TreeConflict {
+                current_tree_version,
+                path,
+                current_version,
+            }),
+            Err(TreeCommitError::Other(e)) => Err(SyncError::Backend(e)),
         }
     }
 

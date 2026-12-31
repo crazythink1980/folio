@@ -22,7 +22,7 @@ use tokio::net::TcpListener;
 
 use folio_protocol::{
     AuthProvider, CommitRequest, Credentials, MissingRequest, MissingResponse, Principal,
-    SessionAuth, SyncError, SyncService,
+    SessionAuth, SyncError, SyncService, TreeCommitRequest, TreeOpDto,
 };
 
 use crate::authz::Authz;
@@ -77,6 +77,19 @@ fn sync_err(e: SyncError) -> Response<Full<Bytes>> {
         SyncError::Conflict { current_version } => json_resp(
             StatusCode::CONFLICT,
             json!({ "error": "version conflict", "current_version": current_version }),
+        ),
+        SyncError::TreeConflict {
+            current_tree_version,
+            path,
+            current_version,
+        } => json_resp(
+            StatusCode::CONFLICT,
+            json!({
+                "error": "tree conflict",
+                "current_tree_version": current_tree_version,
+                "path": path,
+                "current_version": current_version,
+            }),
         ),
         SyncError::NotFound => json_resp(StatusCode::NOT_FOUND, json!({ "error": "not found" })),
         SyncError::BadRequest(m) => json_resp(StatusCode::BAD_REQUEST, json!({ "error": m })),
@@ -215,6 +228,41 @@ async fn handle(state: &SyncHttp, req: Request<Incoming>) -> Response<Full<Bytes
         let version = query.get("version").and_then(|s| s.parse::<i64>().ok());
         return match state.service.manifest(p, version).await {
             Ok(m) => json_resp(StatusCode::OK, serde_json::to_value(m).unwrap_or_default()),
+            Err(e) => sync_err(e),
+        };
+    }
+
+    // GET /tree：当前树版本（树级 commit 的 parent_tree_version）
+    if parts.method == Method::GET && path == "/tree" {
+        return match state.service.tree_version().await {
+            Ok(v) => json_resp(StatusCode::OK, json!({ "tree_version": v })),
+            Err(e) => sync_err(e),
+        };
+    }
+
+    // POST /commit/tree：树级原子提交（put / delete / rename 单事务）
+    if parts.method == Method::POST && path == "/commit/tree" {
+        let req: TreeCommitRequest = match serde_json::from_slice(&body_bytes) {
+            Ok(r) => r,
+            Err(e) => return json_resp(StatusCode::BAD_REQUEST, json!({ "error": e.to_string() })),
+        };
+        // 每用户隔离：所有操作涉及的路径都必须在用户根下。
+        for op in &req.ops {
+            let paths: Vec<&str> = match op {
+                TreeOpDto::Put { path, .. } | TreeOpDto::Delete { path, .. } => vec![path.as_str()],
+                TreeOpDto::Rename { from, to, .. } => vec![from.as_str(), to.as_str()],
+            };
+            for p in paths {
+                if let Some(resp) = path_allowed(p) {
+                    return resp;
+                }
+            }
+        }
+        return match state.service.commit_tree(&req).await {
+            Ok((tv, results)) => json_resp(
+                StatusCode::OK,
+                json!({ "tree_version": tv, "results": results }),
+            ),
             Err(e) => sync_err(e),
         };
     }

@@ -22,7 +22,7 @@ pub use lock::SqliteLockSystem;
 pub use session::{SessionAuth, SessionStore};
 pub use sync::{
     ChunkRefDto, CommitRequest, ListEntry, Manifest, MissingRequest, MissingResponse, SyncError,
-    SyncService,
+    SyncService, TreeCommitRequest, TreeOpDto, TreeOpResultDto,
 };
 pub use sync_client::{SyncOutcome, SyncStatus, SyncTransport, sync_push};
 
