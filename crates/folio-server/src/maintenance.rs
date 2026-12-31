@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use folio_domain::{BlockStore, FolioError};
+use folio_domain::{BlockStore, FolioError, MetadataStore};
 use folio_protocol::SqliteLockSystem;
 use folio_store::{FsBlockStore, SqliteMetadataStore, gc_orphan_blocks};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
@@ -25,6 +25,8 @@ pub struct MaintenanceConfig {
     pub gc_window: Duration,
     /// GC 是否 dry-run。
     pub gc_dry_run: bool,
+    /// 回收站保留期（Duration::ZERO = 不自动清理）。
+    pub trash_retention: Duration,
 }
 
 /// 单实例维护锁：在**独立的** `maintenance.lock.sqlite` 上持有一写事务
@@ -96,6 +98,17 @@ pub async fn run_once(
     locks: &SqliteLockSystem,
     cfg: &MaintenanceConfig,
 ) -> Result<(), FolioError> {
+    // 0) 回收站过期清理：删除超过保留期的已删文件的旧版本与块引用（块由后续 GC 回收）。
+    if !cfg.trash_retention.is_zero() {
+        let cutoff = unix_now() - cfg.trash_retention.as_secs() as i64;
+        let n = meta.purge_expired_trash(cutoff).await?;
+        if n > 0 {
+            meta.append_audit("system", "purge_trash", None, Some(&format!("files={n}")))
+                .await?;
+        }
+        metrics::counter!("folio_purge_trash_total").increment(n);
+    }
+
     // 1) 孤儿块 GC（dry-run 只统计、不删、不写审计）
     match gc_orphan_blocks(blocks, meta, cfg.gc_window, cfg.gc_dry_run).await {
         Ok(r) => {

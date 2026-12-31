@@ -31,3 +31,6 @@ sync_token   = "REPLACE_WITH_RANDOM"
 # 用户根目录自动创建；admin_users 不受限制。
 # isolate_users = true
 # admin_users   = ["admin"]
+
+# 回收站保留天数（删除的旧版本超过此天数由维护任务清理，旧块随后由 GC 回收；0=不自动清理）
+# trash_retention_days = 30

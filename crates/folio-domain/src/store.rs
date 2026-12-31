@@ -6,7 +6,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use crate::error::FolioError;
-use crate::model::{BlockHash, ChunkList, File, FileId, Version, VersionId};
+use crate::model::{BlockHash, ChunkList, DirEntryInfo, File, FileId, Version, VersionId};
 
 /// `Send` 的装箱 Future，用作异步 trait 方法返回类型（std-only、dyn 兼容）。
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -254,4 +254,15 @@ pub trait MetadataStore: Send + Sync {
         parent_tree_version: i64,
         ops: Vec<TreeOp>,
     ) -> BoxFuture<'_, Result<TreeCommitOutcome, TreeCommitError>>;
+
+    /// 清理回收站中超过保留期的条目：删除该文件的全部版本（含块引用）与 `files` 行，
+    /// 旧块成为孤儿交由 GC 回收。返回清理的文件数。`cutoff_ts` 为 Unix 秒（`deleted_at < cutoff_ts`）。
+    fn purge_expired_trash(&self, cutoff_ts: i64) -> BoxFuture<'_, Result<u64, FolioError>>;
+
+    /// 列出某目录的直接子节点，并附带每个文件最新版本的摘要（`version_id` / `size` / `deleted`），
+    /// **一次查询完成**（用于 PROPFIND 与同步 `/list`，避免逐文件 `get_manifest` 的 N+1）。
+    fn list_children_with_head(
+        &self,
+        parent: Option<FileId>,
+    ) -> BoxFuture<'_, Result<Vec<DirEntryInfo>, FolioError>>;
 }

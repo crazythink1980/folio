@@ -363,6 +363,7 @@ async fn main() -> anyhow::Result<()> {
         interval: Duration::from_secs(env_u64("FOLIO_MAINTENANCE_SECS", 3600)),
         gc_window: Duration::from_secs(env_u64("FOLIO_GC_WINDOW_HOURS", 72) * 3600),
         gc_dry_run: env_bool("FOLIO_GC_DRY_RUN", true),
+        trash_retention: Duration::from_secs(config.trash_retention_days * 86_400),
     };
     tracing::info!(
         interval_secs = maint.interval.as_secs(),

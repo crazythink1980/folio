@@ -539,33 +539,25 @@ impl SyncService {
         };
         let children = self
             .meta
-            .list_children(dir_id)
+            .list_children_with_head(dir_id)
             .await
             .map_err(SyncError::from)?;
         let mut out = Vec::with_capacity(children.len());
         for c in children {
-            if c.is_dir {
+            if c.file.is_dir {
                 out.push(ListEntry {
-                    name: c.name,
+                    name: c.file.name,
                     kind: "dir".to_string(),
                     version_id: 0,
                     size: 0,
                 });
-            } else {
-                match self
-                    .meta
-                    .get_manifest(c.id)
-                    .await
-                    .map_err(SyncError::from)?
-                {
-                    Some(v) if !v.deleted => out.push(ListEntry {
-                        name: c.name,
-                        kind: "file".to_string(),
-                        version_id: v.id.0,
-                        size: v.size,
-                    }),
-                    _ => {}
-                }
+            } else if !c.deleted && c.version_id != 0 {
+                out.push(ListEntry {
+                    name: c.file.name,
+                    kind: "file".to_string(),
+                    version_id: c.version_id,
+                    size: c.size,
+                });
             }
         }
         Ok(out)

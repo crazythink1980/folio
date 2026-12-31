@@ -124,6 +124,8 @@ pub struct Config {
     pub isolate_users: bool,
     /// 不受隔离限制的管理员用户名列表。
     pub admin_users: Vec<String>,
+    /// 回收站保留天数（删除的旧版本超过此天数后由维护任务清理，旧块随后由 GC 回收）。0 = 不自动清理。
+    pub trash_retention_days: u64,
 }
 
 impl Default for Config {
@@ -144,6 +146,7 @@ impl Default for Config {
             session_ttl_secs: 43_200,
             isolate_users: false,
             admin_users: Vec::new(),
+            trash_retention_days: 30,
         }
     }
 }
@@ -232,6 +235,11 @@ impl Config {
         if let Ok(v) = env::var("FOLIO_LDAP_BIND_PW") {
             touched = true;
             ldap.bind_pw = Some(v);
+        }
+        if let Ok(v) = env::var("FOLIO_TRASH_RETENTION_DAYS") {
+            if let Ok(n) = v.parse::<u64>() {
+                self.trash_retention_days = n;
+            }
         }
         if let Ok(v) = env::var("FOLIO_ISOLATE_USERS") {
             self.isolate_users =

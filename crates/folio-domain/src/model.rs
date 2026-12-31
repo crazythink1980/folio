@@ -66,6 +66,19 @@ pub struct File {
     pub created_at: i64,
 }
 
+/// 目录列表项：`File` + 当前（最新）版本的摘要信息。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirEntryInfo {
+    /// 文件/目录节点。
+    pub file: File,
+    /// 当前最新版本号（无版本或目录为 0）。
+    pub version_id: i64,
+    /// 当前版本内容大小（目录为 0）。
+    pub size: u64,
+    /// 当前最新版本是否为删除墓碑。
+    pub deleted: bool,
+}
+
 /// 文件内一个块（chunk）的引用：按内容寻址。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChunkRef {

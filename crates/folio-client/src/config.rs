@@ -19,8 +19,10 @@ pub struct Config {
     pub local_dir: PathBuf,
     /// 全量扫描 / pull 周期（秒）。
     pub interval_secs: u64,
-    /// 排除模式（相对路径子串）。
+    /// 排除模式：无通配符时按子串匹配（如 `~$`、`.tmp`）；含 `*`/`?` 时按通配符匹配（`*` 不跨 `/`，`**` 跨 `/`）。
     pub exclude: Vec<String>,
+    /// 只同步这些模式（空 = 全部）。无通配符时匹配同名文件/目录段或路径前缀；含通配符按 glob 匹配。
+    pub include: Vec<String>,
     /// 上传限速（字节/秒，0=不限）。
     pub upload_limit_bps: u64,
     /// 下载限速（字节/秒，0=不限）。
@@ -42,6 +44,7 @@ impl Default for Config {
             local_dir: PathBuf::from("./folio-sync"),
             interval_secs: 300,
             exclude: vec!["~$".to_string(), ".tmp".to_string(), ".swp".to_string()],
+            include: Vec::new(),
             upload_limit_bps: 0,
             download_limit_bps: 0,
             upload_concurrency: 4,

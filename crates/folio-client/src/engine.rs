@@ -26,8 +26,130 @@ pub enum PushOutcome {
     ConflictCopy(String),
 }
 
-/// 递归扫描本地目录（按 exclude 子串过滤），返回文件路径列表。
-pub fn scan_local(root: &Path, exclude: &[String]) -> Result<Vec<PathBuf>> {
+/// 通配符匹配：`*` 匹配任意非 `/` 字符；`**` 匹配任意字符（含 `/`）；`?` 匹配单个非 `/` 字符。
+pub fn glob_match(pat: &str, text: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    fn rec(p: &[char], t: &[char]) -> bool {
+        if p.is_empty() {
+            return t.is_empty();
+        }
+        if p[0] == '*' {
+            if p.get(1) == Some(&'*') {
+                if rec(&p[2..], t) {
+                    return true;
+                }
+                if !t.is_empty() && rec(p, &t[1..]) {
+                    return true;
+                }
+                return false;
+            }
+            if rec(&p[1..], t) {
+                return true;
+            }
+            if !t.is_empty() && t[0] != '/' && rec(p, &t[1..]) {
+                return true;
+            }
+            return false;
+        }
+        if t.is_empty() {
+            return false;
+        }
+        if p[0] == '?' {
+            if t[0] == '/' {
+                return false;
+            }
+            return rec(&p[1..], &t[1..]);
+        }
+        p[0] == t[0] && rec(&p[1..], &t[1..])
+    }
+    rec(&p, &t)
+}
+
+fn has_glob(p: &str) -> bool {
+    p.contains('*') || p.contains('?')
+}
+
+/// 排除规则匹配（`rel` 为相对同步根的路径，无前导 `/`）。
+fn rule_match(pat: &str, rel: &str) -> bool {
+    if pat.is_empty() {
+        return false;
+    }
+    if has_glob(pat) {
+        if pat.contains('/') {
+            glob_match(pat, rel)
+        } else {
+            // 不含 `/` 的通配模式匹配任意路径段（如 `*.tmp` 匹配 `dir/b.tmp`）。
+            rel.split('/').any(|seg| glob_match(pat, seg))
+        }
+    } else if pat.contains('/') {
+        let p = pat.trim_matches('/');
+        rel == p || rel.starts_with(&format!("{p}/")) || rel.contains(pat)
+    } else {
+        rel.contains(pat)
+    }
+}
+
+/// 包含规则匹配。
+fn include_match(pat: &str, rel: &str) -> bool {
+    if pat.is_empty() {
+        return false;
+    }
+    if has_glob(pat) {
+        if pat.contains('/') {
+            glob_match(pat, rel)
+        } else {
+            rel.split('/').any(|seg| glob_match(pat, seg))
+        }
+    } else {
+        let p = pat.trim_matches('/');
+        rel == p || rel.starts_with(&format!("{p}/")) || rel.split('/').any(|s| s == p)
+    }
+}
+
+/// 选择性同步判定：`rel` 是否应被同步（排除优先；`include` 空 = 全部）。
+pub fn path_selected(cfg: &Config, rel: &str) -> bool {
+    if cfg.exclude.iter().any(|p| rule_match(p, rel)) {
+        return false;
+    }
+    if cfg.include.is_empty() {
+        return true;
+    }
+    cfg.include.iter().any(|p| include_match(p, rel))
+}
+
+/// 目录是否可整棵剪枝（不进入）。
+pub fn dir_pruned(cfg: &Config, dir_rel: &str) -> bool {
+    let dir_excluded = cfg.exclude.iter().any(|p| {
+        if rule_match(p, dir_rel) {
+            return true;
+        }
+        // 形如 `dir/**` 的规则：目录本身匹配规则前缀 → 整棵剪枝。
+        if let Some(prefix) = p.strip_suffix("/**") {
+            return prefix.trim_matches('/') == dir_rel;
+        }
+        false
+    });
+    if dir_excluded {
+        return true;
+    }
+    if cfg.include.is_empty() {
+        return false;
+    }
+    // include 有通配符时保守不剪枝；否则仅当目录与某 include 有前缀关系时进入。
+    if cfg.include.iter().any(|p| has_glob(p)) {
+        return false;
+    }
+    !cfg.include.iter().any(|p| {
+        let q = p.trim_matches('/');
+        dir_rel == q
+            || dir_rel.starts_with(&format!("{q}/"))
+            || q.starts_with(&format!("{dir_rel}/"))
+    })
+}
+
+/// 递归扫描本地目录（按 include/exclude 选择性过滤），返回文件路径列表。
+pub fn scan_local(root: &Path, cfg: &Config) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -37,23 +159,18 @@ pub fn scan_local(root: &Path, exclude: &[String]) -> Result<Vec<PathBuf>> {
         };
         for entry in rd.flatten() {
             let path = entry.path();
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            // 内部状态/临时文件绝不参与同步。
+            if rel.contains(".foliosyncd") || rel.ends_with(".foliotmp") {
+                continue;
+            }
             match entry.file_type() {
-                Ok(ft) if ft.is_dir() => stack.push(path),
-                Ok(ft) if ft.is_file() => {
-                    let rel = path
-                        .strip_prefix(root)
-                        .unwrap_or(&path)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    // 排除项 + 内部状态/临时文件（绝不把 sync_state / 临时文件同步出去）。
-                    if rel.contains(".foliosyncd")
-                        || rel.ends_with(".foliotmp")
-                        || exclude.iter().any(|e| !e.is_empty() && rel.contains(e))
-                    {
-                        continue;
-                    }
-                    out.push(path);
-                }
+                Ok(ft) if ft.is_dir() && !dir_pruned(cfg, &rel) => stack.push(path),
+                Ok(ft) if ft.is_file() && path_selected(cfg, &rel) => out.push(path),
                 _ => {}
             }
         }
@@ -246,7 +363,7 @@ pub fn push_dir(
     remote_root: &str,
 ) -> Result<Vec<(String, PushOutcome)>> {
     let mut results = Vec::new();
-    for file in scan_local(local_root, &cfg.exclude)? {
+    for file in scan_local(local_root, cfg)? {
         let remote = remote_path(local_root, &file, remote_root);
         match push_file(client, state, &file, &remote, host, cfg) {
             Ok(outcome) => results.push((remote, outcome)),
@@ -406,11 +523,22 @@ pub fn pull_tree(
     for e in &entries {
         let remote = join_remote(remote_root, &e.name);
         let local = local_root.join(&e.name);
+        let rel = remote
+            .trim_start_matches('/')
+            .strip_prefix(remote_root.trim_start_matches('/'))
+            .map(|r| r.trim_start_matches('/').to_string())
+            .unwrap_or_else(|| e.name.clone());
         if e.kind == "dir" {
+            if dir_pruned(cfg, &rel) {
+                continue;
+            }
             std::fs::create_dir_all(&local).ok();
             let sub = pull_tree(client, state, &local, &remote, cfg)?;
             sum.downloaded += sub.downloaded;
             sum.deleted_backup += sub.deleted_backup;
+            continue;
+        }
+        if !path_selected(cfg, &rel) {
             continue;
         }
         match state.get(&remote)? {
@@ -447,6 +575,9 @@ pub fn pull_tree(
         let Some(rel) = relative_under(remote_root, &path) else {
             continue;
         };
+        if !path_selected(cfg, rel) {
+            continue;
+        }
         let mut it = rel.splitn(2, '/');
         let first = it.next().unwrap_or("");
         let deeper = it.next();
@@ -496,6 +627,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn selective_sync_rules() {
+        let cfg = Config {
+            exclude: vec![
+                "~$".to_string(),
+                "*.tmp".to_string(),
+                "build/**".to_string(),
+            ],
+            include: vec![],
+            ..Config::default()
+        };
+        // 旧语义：无通配符按子串
+        assert!(!path_selected(&cfg, "a/~$doc.docx"));
+        assert!(!path_selected(&cfg, "dir/b.tmp")); // glob *.tmp
+        assert!(!path_selected(&cfg, "build/x/y.o")); // glob build/**
+        assert!(path_selected(&cfg, "src/main.rs"));
+        // 目录剪枝
+        assert!(dir_pruned(&cfg, "build"));
+        assert!(!dir_pruned(&cfg, "src"));
+
+        let cfg2 = Config {
+            exclude: vec![],
+            include: vec!["src".to_string()],
+            ..Config::default()
+        };
+        assert!(path_selected(&cfg2, "src/main.rs"));
+        assert!(!path_selected(&cfg2, "docs/a.md"));
+        assert!(dir_pruned(&cfg2, "docs"));
+        assert!(!dir_pruned(&cfg2, "src"));
+    }
+
+    #[test]
     fn conflict_name_format() {
         let n = conflict_name("/dir/doc.txt", "hostA");
         assert!(n.starts_with("/dir/doc (conflict from hostA "));
@@ -510,7 +672,11 @@ mod tests {
         std::fs::write(dir.join("keep.txt"), b"x").unwrap();
         std::fs::write(dir.join("sub/v.txt"), b"y").unwrap();
         std::fs::write(dir.join("~$lock.tmp"), b"z").unwrap();
-        let files = scan_local(&dir, &["~$".to_string()]).unwrap();
+        let cfg = Config {
+            exclude: vec!["~$".to_string()],
+            ..Config::default()
+        };
+        let files = scan_local(&dir, &cfg).unwrap();
         let rel: Vec<String> = files
             .iter()
             .map(|p| {

@@ -326,19 +326,19 @@ impl DavFileSystem for FolioFs {
                 Resolved::Found(_) => return Err(FsError::Forbidden),
                 Resolved::Missing => return Err(FsError::NotFound),
             };
-            let children = meta.list_children(parent_id).await.map_err(fs_err)?;
+            // 一次查询取“子项 + 最新版本摘要”（替代逐文件 get_manifest 的 N+1）。
+            let children = meta
+                .list_children_with_head(parent_id)
+                .await
+                .map_err(fs_err)?;
             let mut entries: Vec<Box<dyn DavDirEntry>> = Vec::with_capacity(children.len());
-            for f in children {
-                // 简单实现：逐文件 get_manifest 求大小（大目录 P99 见验收记录，P7 再优化）。
-                let size = if f.is_dir {
-                    0
-                } else {
-                    meta.get_manifest(f.id)
-                        .await
-                        .map_err(fs_err)?
-                        .map(|v| v.size)
-                        .unwrap_or(0)
-                };
+            for c in children {
+                // 墓碑（已删除）文件不出现在 WebDAV 目录中。
+                if c.deleted {
+                    continue;
+                }
+                let f = c.file;
+                let size = if f.is_dir { 0 } else { c.size };
                 entries.push(Box::new(FolioDirEntry {
                     name: f.name.clone().into_bytes(),
                     meta: FolioMetaData::from_file(&f, size),

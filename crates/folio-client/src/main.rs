@@ -217,7 +217,7 @@ fn run_cycle(ctx: &Ctx) -> Result<()> {
     if !pending.is_empty() {
         // 候选新文件：本地存在、sync_state 无记录、非待删
         let mut new_files: Vec<(String, String)> = Vec::new();
-        for file in engine::scan_local(&ctx.cfg.local_dir, &ctx.cfg.exclude)? {
+        for file in engine::scan_local(&ctx.cfg.local_dir, &ctx.cfg)? {
             let remote = local_to_remote(&root, &ctx.cfg.local_dir, &file);
             if ctx.state.get(&remote)?.is_none() && !ctx.state.has_local_delete(&remote)? {
                 if let Ok(h) = folio_client::chunk::file_blake3(&file) {

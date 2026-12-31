@@ -14,7 +14,7 @@ use sqlx::Row;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 
 use folio_domain::{
-    BlockHash, BoxFuture, ChunkList, ChunkRef, CommitError, File, FileId, FolioError,
+    BlockHash, BoxFuture, ChunkList, ChunkRef, CommitError, DirEntryInfo, File, FileId, FolioError,
     MetadataStore, TrashEntry, TreeCommitError, TreeCommitOutcome, TreeOp, TreeOpResult, Version,
     VersionId,
 };
@@ -735,6 +735,84 @@ impl MetadataStore for SqliteMetadataStore {
                     r.try_get::<i64, _>("deleted_at").map_err(db_err)?,
                     r.try_get::<i64, _>("version_id").map_err(db_err)?,
                 ));
+            }
+            Ok(out)
+        })
+    }
+
+    fn purge_expired_trash(&self, cutoff_ts: i64) -> BoxFuture<'_, Result<u64, FolioError>> {
+        Box::pin(async move {
+            let mut conn = self.pool.acquire().await.map_err(db_err)?;
+            sqlx::query("BEGIN IMMEDIATE")
+                .execute(&mut *conn)
+                .await
+                .map_err(db_err)?;
+            let res = purge_trash_inner(&mut conn, cutoff_ts).await;
+            match res {
+                Ok(n) => {
+                    if n > 0 {
+                        bump_tree_conn(&mut conn).await.map_err(db_err)?;
+                    }
+                    sqlx::query("COMMIT")
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(db_err)?;
+                    Ok(n)
+                }
+                Err(e) => {
+                    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                    Err(e)
+                }
+            }
+        })
+    }
+
+    fn list_children_with_head(
+        &self,
+        parent: Option<FileId>,
+    ) -> BoxFuture<'_, Result<Vec<DirEntryInfo>, FolioError>> {
+        Box::pin(async move {
+            let sql = "SELECT f.id, f.name, f.parent_id, f.is_dir, f.created_at, \
+                       COALESCE(v.id, 0) AS vid, COALESCE(v.size, 0) AS vsize, \
+                       COALESCE(v.deleted, 0) AS vdeleted \
+                       FROM files f \
+                       LEFT JOIN versions v ON v.id = (SELECT MAX(id) FROM versions WHERE file_id = f.id) \
+                       WHERE parent_id IS NULL ORDER BY f.name";
+            let sql_some = "SELECT f.id, f.name, f.parent_id, f.is_dir, f.created_at, \
+                       COALESCE(v.id, 0) AS vid, COALESCE(v.size, 0) AS vsize, \
+                       COALESCE(v.deleted, 0) AS vdeleted \
+                       FROM files f \
+                       LEFT JOIN versions v ON v.id = (SELECT MAX(id) FROM versions WHERE file_id = f.id) \
+                       WHERE f.parent_id = ? ORDER BY f.name";
+            let rows = match parent {
+                Some(p) => sqlx::query(sql_some)
+                    .bind(p.0)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(db_err)?,
+                None => sqlx::query(sql)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(db_err)?,
+            };
+            let mut out = Vec::with_capacity(rows.len());
+            for r in rows {
+                let file = File {
+                    id: FileId(r.try_get::<i64, _>("id").map_err(db_err)?),
+                    name: r.try_get::<String, _>("name").map_err(db_err)?,
+                    parent_id: r
+                        .try_get::<Option<i64>, _>("parent_id")
+                        .map_err(db_err)?
+                        .map(FileId),
+                    is_dir: r.try_get::<i64, _>("is_dir").map_err(db_err)? != 0,
+                    created_at: r.try_get::<i64, _>("created_at").map_err(db_err)?,
+                };
+                out.push(DirEntryInfo {
+                    version_id: r.try_get::<i64, _>("vid").map_err(db_err)?,
+                    size: r.try_get::<i64, _>("vsize").map_err(db_err)? as u64,
+                    deleted: r.try_get::<i64, _>("vdeleted").map_err(db_err)? != 0,
+                    file,
+                });
             }
             Ok(out)
         })
@@ -1465,6 +1543,46 @@ async fn tree_commit_inner(
     Ok((new_tree, results))
 }
 
+/// 清理过期的回收站条目：删文件的所有版本与块引用、删 files 行与 trash 行（不删块文件）。
+async fn purge_trash_inner(
+    conn: &mut sqlx::SqliteConnection,
+    cutoff_ts: i64,
+) -> Result<u64, FolioError> {
+    let rows = sqlx::query("SELECT file_id FROM trash WHERE deleted_at < ?")
+        .bind(cutoff_ts)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(db_err)?;
+    let mut n = 0u64;
+    for r in rows {
+        let file_id: i64 = r.try_get("file_id").map_err(db_err)?;
+        sqlx::query(
+            "DELETE FROM chunks WHERE version_id IN (SELECT id FROM versions WHERE file_id = ?)",
+        )
+        .bind(file_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        sqlx::query("DELETE FROM versions WHERE file_id = ?")
+            .bind(file_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(db_err)?;
+        sqlx::query("DELETE FROM trash WHERE file_id = ?")
+            .bind(file_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(db_err)?;
+        sqlx::query("DELETE FROM files WHERE id = ?")
+            .bind(file_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(db_err)?;
+        n += 1;
+    }
+    Ok(n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1510,6 +1628,43 @@ mod tests {
         cl.push(ChunkRef::new(hash(1), 0, 100));
         cl.push(ChunkRef::new(hash(2), 100, 200));
         cl
+    }
+
+    #[tokio::test]
+    async fn purge_trash_removes_old_versions_and_releases_blocks() {
+        let store = SqliteMetadataStore::open_in_memory().await.unwrap();
+        let f = store.create_file("x.txt", None, false).await.unwrap();
+        let mut cl = ChunkList::new();
+        cl.push(ChunkRef::new(hash(1), 0, 5));
+        let v1 = store.create_version(f.id, cl, None).await.unwrap();
+        let d = store.delete_version_cas(f.id, v1.id.0, None).await.unwrap();
+        assert!(d.deleted);
+        let cutoff = now() + 1;
+        assert_eq!(store.purge_expired_trash(cutoff).await.unwrap(), 1);
+        assert!(store.get_manifest(f.id).await.unwrap().is_none());
+        assert!(store.list_trash().await.unwrap().is_empty());
+        assert!(store.list_children(None).await.unwrap().is_empty());
+        assert!(
+            !store
+                .referenced_hashes()
+                .await
+                .unwrap()
+                .contains(hash(1).as_bytes())
+        );
+    }
+
+    #[tokio::test]
+    async fn list_children_with_head_returns_sizes() {
+        let store = SqliteMetadataStore::open_in_memory().await.unwrap();
+        let f = store.create_file("a.txt", None, false).await.unwrap();
+        let mut cl = ChunkList::new();
+        cl.push(ChunkRef::new(hash(1), 0, 42));
+        let v = store.create_version(f.id, cl, None).await.unwrap();
+        let list = store.list_children_with_head(None).await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].version_id, v.id.0);
+        assert_eq!(list[0].size, 42);
+        assert!(!list[0].deleted);
     }
 
     #[tokio::test]
