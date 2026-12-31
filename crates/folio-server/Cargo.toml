@@ -11,7 +11,7 @@ path = "src/main.rs"
 [features]
 default = []
 # 真实 ldap3 后端（可选；不进入默认构建）
-ldap = ["dep:ldap3"]
+ldap = ["dep:ldap3", "dep:rustls021"]
 
 [dependencies]
 folio-domain.workspace = true
@@ -36,3 +36,5 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 rustls-pemfile = "2"
 ldap3 = { version = "0.11", default-features = false, features = ["sync", "tls-rustls"], optional = true }
+# ldap3 0.11 用 rustls 0.21 的 ClientConfig（set_config 自定义信任集）；与服务器 TLS 用的 rustls 0.23 并存。
+rustls021 = { package = "rustls", version = "0.21", optional = true }

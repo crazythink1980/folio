@@ -893,6 +893,7 @@ dependencies = [
  "ldap3",
  "metrics",
  "metrics-exporter-prometheus",
+ "rustls 0.21.12",
  "rustls 0.23.48",
  "rustls-pemfile 2.2.0",
  "serde",

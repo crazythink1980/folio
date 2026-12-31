@@ -22,6 +22,8 @@ sync_token   = "REPLACE_WITH_RANDOM"
 # group_attr  = "memberOf"
 # starttls    = false                # 对 ldap:// 用 StartTLS（389 → TLS）
 # list_filter = "(objectClass=person)"  # AD 同步列举用户的过滤器；缺省由 user_filter 推导（{user}→*）
+# ca_cert     = "/etc/folio/ca/corp-root-ca.crt"  # LDAPS/StartTLS 信任的 CA（PEM）；省缺用系统信任库
+# no_tls_verify = false                # 仅测试：跳过 AD 服务器证书校验（生产不要开）
 
 # 登录会话 token 有效期（秒；ldap 模式；默认 43200=12h）
 # session_ttl_secs = 43200

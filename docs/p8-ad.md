@@ -100,6 +100,10 @@ systemctl enable --now foliod
 - **Admin API** 仍用 `admin_token`（与 AD 无关）。
 
 ### 排障 / 注意（重要）
+- **信任 AD 证书（二选一）**：
+  1) 系统信任库：把 AD 根 CA 装进 foliod 所在机器的系统信任（见下）；
+  2) 只给 foliod：在 `folio.toml` 的 `[ldap]` 设 `ca_cert = "/etc/folio/ca/corp-root-ca.crt"`（PEM；只信任该文件内的 CA，不依赖系统信任库；env `FOLIO_LDAP_CA_CERT`）。
+- **仅测试**可设 `[ldap] no_tls_verify = true`（env `FOLIO_LDAP_NO_TLS_VERIFY`）跳过证书校验——**生产不要开**（会在日志打警告）。
 - **必须用 LDAPS/可信证书**：`FOLIO_LDAP_URL=ldaps://...:636`。ldap3(tls-rustls) 会校验证书；**AD 用内部 CA 时，请把该 CA 装入系统信任**（`cp ca.crt /etc/pki/ca-trust/source/anchors/ && update-ca-trust`）后再启动，否则 bind 报证书错误。
 - **登录名与过滤器要匹配**：客户端若发 `DOMAIN\user`，`(sAMAccountName={user})` 不会命中；建议用户用纯账号或 UPN，并按登录形态设置 `FOLIO_LDAP_USER_FILTER`（如 `(userPrincipalName={user})`）。
 - 认证每次请求做“服务账号搜索 + 用户 bind”两次 LDAP 往返（当前未加连接池/缓存，P8 可优化）。

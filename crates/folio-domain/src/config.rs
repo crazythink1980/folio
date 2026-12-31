@@ -57,6 +57,10 @@ pub struct LdapSettings {
     /// AD 同步列举用户用的过滤器；`None` 时由 `user_filter` 推导（`{user}`→`*`），
     /// 使 `users_cache` 恰好等于“有权认证的本系统用户”。
     pub list_filter: Option<String>,
+    /// LDAPS / StartTLS 时信任的 CA 证书（PEM 文件路径；`None` = 用系统信任库）。
+    pub ca_cert: Option<String>,
+    /// 跳过 TLS 证书校验（**仅测试用**；生产不要开）。
+    pub no_tls_verify: bool,
 }
 
 impl LdapSettings {
@@ -84,6 +88,8 @@ impl Default for LdapSettings {
             group_attr: "memberOf".to_string(),
             starttls: false,
             list_filter: None,
+            ca_cert: None,
+            no_tls_verify: false,
         }
     }
 }
@@ -261,6 +267,15 @@ impl Config {
             touched = true;
             ldap.list_filter = Some(v);
         }
+        if let Ok(v) = env::var("FOLIO_LDAP_CA_CERT") {
+            touched = true;
+            ldap.ca_cert = Some(v);
+        }
+        if let Ok(v) = env::var("FOLIO_LDAP_NO_TLS_VERIFY") {
+            touched = true;
+            ldap.no_tls_verify =
+                matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+        }
         if let Ok(v) = env::var("FOLIO_LDAP_STARTTLS") {
             touched = true;
             ldap.starttls = matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
@@ -347,5 +362,17 @@ mod tests {
             ..LdapSettings::default()
         };
         assert_eq!(e.effective_list_filter(), "(objectClass=user)");
+    }
+
+    #[test]
+    fn ldap_ca_cert_and_no_tls_verify_parse() {
+        let cfg: Config = toml::from_str(
+            "[ldap]\nurl = \"ldaps://dc01.corp.example.com:636\"\nbase_dn = \"DC=corp,DC=example,DC=com\"\nca_cert = \"/etc/folio/ca/corp-root-ca.crt\"\nno_tls_verify = true\n",
+        )
+        .unwrap();
+        let l = cfg.ldap.expect("ldap table");
+        assert_eq!(l.ca_cert.as_deref(), Some("/etc/folio/ca/corp-root-ca.crt"));
+        assert!(l.no_tls_verify);
+        assert!(!l.starttls);
     }
 }

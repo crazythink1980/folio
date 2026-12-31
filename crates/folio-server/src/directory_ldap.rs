@@ -29,6 +29,8 @@ pub struct Ldap3Backend {
     group_attr: String,
     starttls: bool,
     list_filter: String,
+    ca_cert: Option<String>,
+    no_tls_verify: bool,
 }
 
 /// RFC4515 过滤值转义。
@@ -60,12 +62,23 @@ impl Ldap3Backend {
             group_attr: s.group_attr.clone(),
             starttls: s.starttls,
             list_filter: s.effective_list_filter(),
+            ca_cert: s.ca_cert.clone(),
+            no_tls_verify: s.no_tls_verify,
         })
     }
 
     fn conn(&self) -> Result<LdapConn, DirectoryFailure> {
         // 对 ldap:// 可按配置启用 StartTLS（389 端口升级 TLS）。
-        let settings = LdapConnSettings::new().set_starttls(self.starttls);
+        let mut settings = LdapConnSettings::new().set_starttls(self.starttls);
+        if self.no_tls_verify {
+            // 仅测试：跳过证书校验（生产不要用）。
+            tracing::warn!("ldap no_tls_verify=true：跳过 AD 服务器证书校验（仅测试用）");
+            settings = settings.set_no_tls_verify(true);
+        } else if let Some(ca) = &self.ca_cert {
+            // 只信任指定的 CA（PEM），不依赖系统信任库。
+            let cfg = build_tls_config(ca)?;
+            settings = settings.set_config(cfg);
+        }
         LdapConn::with_settings(settings, &self.url).map_err(|e| DirectoryFailure(e.to_string()))
     }
 
@@ -179,6 +192,31 @@ impl DirectoryBackend for Ldap3Backend {
     }
 }
 
+/// 用 `ca_cert`（PEM）构建 rustls 0.21 的 `ClientConfig`（只信任该 CA 文件）。
+fn build_tls_config(ca_cert: &str) -> Result<Arc<rustls021::ClientConfig>, DirectoryFailure> {
+    use std::io::BufReader;
+    let mut roots = rustls021::RootCertStore::empty();
+    let f = std::fs::File::open(ca_cert)
+        .map_err(|e| DirectoryFailure(format!("open ldap ca_cert {ca_cert}: {e}")))?;
+    let mut rd = BufReader::new(f);
+    let mut any = false;
+    for c in rustls_pemfile::certs(&mut rd) {
+        let c = c.map_err(|e| DirectoryFailure(format!("parse ca_cert: {e}")))?;
+        roots
+            .add(&rustls021::Certificate(c.as_ref().to_vec()))
+            .map_err(|e| DirectoryFailure(format!("add ca cert: {e}")))?;
+        any = true;
+    }
+    if !any {
+        return Err(DirectoryFailure(format!("no certificates in {ca_cert}")));
+    }
+    let cfg = rustls021::ClientConfig::builder()
+        .with_safe_defaults()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(cfg))
+}
+
 /// 供 `directory::build()` 使用的装配入口（feature=ldap 时优先真实后端）。
 pub fn backend_from_settings(s: &LdapSettings) -> Option<Arc<dyn DirectoryBackend>> {
     Ldap3Backend::from_settings(s).map(|b| Arc::new(b) as Arc<dyn DirectoryBackend>)
@@ -199,9 +237,47 @@ mod tests {
             group_attr: "memberOf".to_string(),
             starttls: false,
             list_filter: "(objectClass=person)".to_string(),
+            ca_cert: None,
+            no_tls_verify: false,
         };
         // 连不上 → Err（而不是 panic）
         assert!(b.bind("alice", "pw").is_err());
         assert!(b.list_users().is_err());
+    }
+}
+
+#[cfg(test)]
+mod tls_config_tests {
+    use super::*;
+
+    const TEST_CA_PEM: &str = r#"-----BEGIN CERTIFICATE-----
+MIIC5DCCAcygAwIBAgIUf2TCkgSSbVZ8sxpO9TqjY9T1V5kwDQYJKoZIhvcNAQEL
+BQAwEjEQMA4GA1UEAwwHdGVzdC1jYTAeFw0yNjEyMzExNTA3MjVaFw0zNjEyMjgx
+NTA3MjVaMBIxEDAOBgNVBAMMB3Rlc3QtY2EwggEiMA0GCSqGSIb3DQEBAQUAA4IB
+DwAwggEKAoIBAQDgfp0fKTP4KOV6zeEgaDQzCPt0wfZdyHWyMX3XxA4laDWiOjjR
+tQjA4u/WAxYabhlyo9BexI4o8+EcQp/DUGK3ttnHxb7T/KzHBbKCQ24U4lht4Rry
+B8QSAHApQ6vPShmKeHNhK4ce8FE9gAmhCEn5HbPubGb2xSQRaNZGS6Ia3gr4tS1S
+z4aoi0VqY+crwFnMK9kY8AwcNrd6BhX46CZfPNr9eMcvsUahip+vkof6tV4p+ism
+5g+Ub4Sby7jKGESaOb9QpsNgoFVEt9hRAxz+XHps8kkyh7K1Ko3LKs7B+3QNYJ0A
+dBfHlPjsECs4mu/hKa+GacaU4tr1QybfyQTBAgMBAAGjMjAwMB0GA1UdDgQWBBQ3
+7O4IgALL39hzXu0OMr3kmqsvYzAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEB
+CwUAA4IBAQBn293mcBVNmZcMouoJNpm+zhwn3wdTm5tPfgRovVgAfW1sYStIfhT+
+K2G3ubTaC53plxEbC6C9iO+91kn5dolB1DKIKr4YHxdURjXzkawXoKqHNEfsSlT8
+eOin1PP8R8Xv8aogwOCtKG1E2Rq6Z/TN85T3M3ghMJT4m0QXD7q5+te7gMxuFH0F
+GQmGtCqENltxzIf1tTSbK9uqKsPqzbiqzYu/MNPQeonfat8CPb55E8mgsrh3Uy/6
+qpdLavpiIE6iMBNzPOonx8XDeD+U/c3ta0YZtEieVWx7MtRVzI/a34J/Gz6BN+EO
+46HsbxEqJyz+dm83roRa/llz4X3xaD3F
+-----END CERTIFICATE-----
+"#;
+
+    #[test]
+    fn build_tls_config_parses_pem_and_errors_on_missing() {
+        let dir = std::env::temp_dir().join(format!("folio-ldap-tls-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let ca = dir.join("ca.crt");
+        std::fs::write(&ca, TEST_CA_PEM).unwrap();
+        assert!(build_tls_config(ca.to_str().unwrap()).is_ok());
+        assert!(build_tls_config(dir.join("nope.crt").to_str().unwrap()).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
